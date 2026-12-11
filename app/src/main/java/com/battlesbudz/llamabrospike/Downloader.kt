@@ -1,20 +1,25 @@
-
 package com.battlesbudz.llamabrospike
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
 object Downloader {
-    /** Downloads to dest via .part file. Fails loudly; never leaves a partial as installed. */
-    suspend fun download(url: String, dest: File, token: String? = null, onProgress: (Long, Long) -> Unit) =
+    /**
+     * Downloads to dest via .part file, RESUMING from the .part size with a
+     * Range request when the server allows it. Fails loudly; never leaves a
+     * partial file as installed. No accounts, no tokens.
+     */
+    suspend fun download(url: String, dest: File, onProgress: (Long, Long) -> Unit) =
         withContext(Dispatchers.IO) {
             val part = File(dest.parentFile, dest.name + ".part")
+            val resumeFrom = if (part.exists()) part.length() else 0L
             var conn = URL(url).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
-            if (!token.isNullOrBlank()) conn.setRequestProperty("Authorization", "Bearer $token")
+            if (resumeFrom > 0) conn.setRequestProperty("Range", "bytes=$resumeFrom-")
             conn.connectTimeout = 30_000; conn.readTimeout = 60_000
             var hops = 0
             while (conn.responseCode in 301..308 && hops < 6) {
@@ -22,21 +27,23 @@ object Downloader {
                 conn.disconnect()
                 conn = URL(loc).openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = false
-                // token only to huggingface.co, never to redirect targets
-                if (!token.isNullOrBlank() && loc.contains("huggingface.co"))
-                    conn.setRequestProperty("Authorization", "Bearer $token")
+                if (resumeFrom > 0) conn.setRequestProperty("Range", "bytes=$resumeFrom-")
                 conn.connectTimeout = 30_000; conn.readTimeout = 60_000
                 hops++
             }
-            if (conn.responseCode !in 200..299) {
-                val code = conn.responseCode; conn.disconnect()
-                throw IllegalStateException("HTTP $code downloading ${dest.name}" +
-                    if (code == 401 || code == 403) " (gated: accept the license on Hugging Face and paste a read token)" else "")
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                throw IllegalStateException("HTTP $code downloading ${dest.name}")
             }
-            val total = conn.contentLengthLong
+            val appending = code == 206 && resumeFrom > 0
+            val total = if (conn.contentLengthLong > 0)
+                conn.contentLengthLong + if (appending) resumeFrom else 0 else -1L
+            var done = if (appending) resumeFrom else 0L
+            onProgress(done, total)
             conn.inputStream.use { input ->
-                part.outputStream().use { out ->
-                    val buf = ByteArray(256 * 1024); var done = 0L; var last = 0L
+                FileOutputStream(part, appending).use { out ->
+                    val buf = ByteArray(256 * 1024); var last = done
                     while (true) {
                         val n = input.read(buf); if (n < 0) break
                         out.write(buf, 0, n); done += n
