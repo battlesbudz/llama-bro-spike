@@ -8,11 +8,9 @@ import android.graphics.Color
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
-import android.text.InputType
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -34,33 +32,16 @@ class MainActivity : ComponentActivity() {
     private var lastDiag: JSONObject? = null
     private var asrResult: JSONObject? = null
     @Volatile private var earsLive = false
+    private lateinit var bigStatus: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var runBtn: Button
+    private lateinit var sendBtn: Button
+    @Volatile private var testRunning = false
+    private var pendingTestAfterPerm = false
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         log("Permissions: $res")
-    }
-    private val importLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isEmpty()) return@registerForActivityResult
-        scope.launch(Dispatchers.IO) {
-            var copied = 0
-            for (uri in uris) {
-                val name = displayName(uri) ?: continue
-                if (name in Ears.FILES || name == "silero_vad.onnx") {
-                    contentResolver.openInputStream(uri)?.use { input ->
-                        File(Store.earsDir(this@MainActivity), name).outputStream().use { input.copyTo(it) }
-                    }
-                    copied++
-                }
-            }
-            withContext(Dispatchers.Main) { log("Imported $copied ear files. Ears installed: ${Ears.installed(this@MainActivity)}"); refreshStatus() }
-        }
-    }
-
-    private fun displayName(uri: Uri): String? {
-        contentResolver.query(uri, null, null, null, null)?.use { c ->
-            val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (i >= 0 && c.moveToFirst()) return c.getString(i)
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')
+        if (pendingTestAfterPerm) { pendingTestAfterPerm = false; startTest() }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -84,87 +65,93 @@ class MainActivity : ComponentActivity() {
         }
 
         root.addView(TextView(this).apply { text = "Llama Bro Spike"; textSize = 26f; setTextColor(Color.WHITE) })
-        root.addView(note("Standalone spike — not Faraday. Pinned backends, no silent fallback. Transcript-only ambient, nothing leaves the phone."))
+        root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
+        bigStatus = TextView(this).apply { text = "Tap Run test. First run downloads about 2.8 GB on Wi-Fi; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        root.addView(bigStatus)
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
+        root.addView(progressBar)
+        runBtn = Button(this).apply {
+            text = "▶  Run test"; textSize = 24f
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 180)
+            setOnClickListener { runTest() }
+        }
+        root.addView(runBtn)
+        sendBtn = Button(this).apply {
+            text = "Send result"; textSize = 20f; isEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 150)
+            setOnClickListener { exportJson() }
+        }
+        root.addView(sendBtn)
         statusView = note(""); root.addView(statusView)
+        val secondary = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
+        root.addView(btn("More options (chat, ambient, Gemma) — not needed for the test") {
+            secondary.visibility = if (secondary.visibility == android.view.View.GONE) android.view.View.VISIBLE else android.view.View.GONE
+        })
+        root.addView(secondary)
 
-        // ---- Models ----
-        root.addView(title("1. Models (download once, Wi-Fi)"))
+        // ---- Models (secondary) ----
+        secondary.addView(title("1. Models (download once, Wi-Fi)"))
         for (spec in Models.ALL) {
-            root.addView(btn("Download ${spec.label} (${spec.approxGb})") { downloadModel(spec) })
+            secondary.addView(btn("Download ${spec.label} (${spec.approxGb})") { downloadModel(spec) })
         }
         val brainRow = row(
             btn("Brain: Qwen (primary)") { selectedBrain = Models.QWEN; log("Brain = Qwen3.5-4B") },
             btn("Brain: Gemma E2B") { selectedBrain = Models.GEMMA; log("Brain = Gemma 3n E2B") },
-        ); root.addView(brainRow)
+        ); secondary.addView(brainRow)
         val backendRow = row(
             btn("Backend: NPU") { selectedBackend = DeviceKind.Npu; log("Backend pinned NPU") },
             btn("Backend: GPU") { selectedBackend = DeviceKind.Gpu; log("Backend pinned GPU") },
             btn("Backend: CPU") { selectedBackend = DeviceKind.Cpu; log("Backend pinned CPU (labeled, never silent)") },
-        ); root.addView(backendRow)
+        ); secondary.addView(backendRow)
 
         // ---- Diagnostics ----
-        root.addView(title("2. Diagnostics (kill criteria)"))
-        root.addView(note(Diagnostics.KILL_CRITERIA.joinToString("\n") { "• $it" }))
-        root.addView(btn("Run brain diagnostics (backends, decode, TTFT, tools)") { runDiag() })
-        root.addView(btn("Export diagnostics JSON (share)") { exportJson() })
+        secondary.addView(title("2. Diagnostics (kill criteria)"))
+        secondary.addView(note(Diagnostics.KILL_CRITERIA.joinToString("\n") { "• $it" }))
+        secondary.addView(btn("Run brain diagnostics (backends, decode, TTFT, tools)") { runDiag() })
+        secondary.addView(btn("Export diagnostics JSON (share)") { exportJson() })
 
         // ---- Chat + tools ----
-        root.addView(title("3. Chat + typed tools (approval demo)"))
-        root.addView(btn("Load brain for chat (pinned backend above)") { loadChat() })
+        secondary.addView(title("3. Chat + typed tools (approval demo)"))
+        secondary.addView(btn("Load brain for chat (pinned backend above)") { loadChat() })
         val chatInput = EditText(this).apply {
             hint = "Try: Remind me to water the plants tonight"
             setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
         }
-        root.addView(chatInput)
-        root.addView(btn("Send") { sendChat(chatInput.text.toString()) })
+        secondary.addView(chatInput)
+        secondary.addView(btn("Send") { sendChat(chatInput.text.toString()) })
         val approvalRow = row(
             btn("Approve tool call") { decideApproval(true) },
             btn("Deny tool call") { decideApproval(false) },
-        ); root.addView(approvalRow)
+        ); secondary.addView(approvalRow)
 
         // ---- Ears ----
-        root.addView(title("4. Ears — VoxNexus 24M (gated download)"))
-        root.addView(note("Weights are gated: accept the VoxNexus license on Hugging Face (free, evaluation/personal), create a read token, paste it here. Or import the 4 int8 files + silero_vad.onnx. Token stays on this phone."))
-        val tokenInput = EditText(this).apply {
-            hint = "Hugging Face read token (hf_…)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-            setText(getSharedPreferences("spike", MODE_PRIVATE).getString("hfToken", ""))
-        }
-        root.addView(tokenInput)
-        root.addView(btn("Open VoxNexus license page") {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1")))
-        })
-        root.addView(btn("Download ears with token (+ Silero VAD)") {
-            val tok = tokenInput.text.toString().trim()
-            getSharedPreferences("spike", MODE_PRIVATE).edit().putString("hfToken", tok).apply()
-            downloadEars(tok)
-        })
-        root.addView(btn("Import ear files instead") { importLauncher.launch(arrayOf("*/*")) })
-        root.addView(note("ASR check: tap, then read this sentence aloud: \"The quick brown fox jumps over the lazy dog near the harbor.\""))
-        root.addView(btn("Run ASR check (10 s recording)") { runAsrCheck() })
-        root.addView(btn("Live ears on/off (streaming partials)") { toggleLiveEars() })
+        secondary.addView(title("4. Ears — public Zipformer 20M stand-in"))
+        secondary.addView(note("VoxNexus weights are gated, so the test uses a public Apache-2.0 streaming Zipformer instead. No account, no token. VoxNexus itself stays untested and the verdict says so."))
+        secondary.addView(btn("Download ears") { scope.launch { runCatching { downloadEarsSuspend(0, 100) }.onFailure { log("Ears FAILED: ${it.message}") }; refreshStatus() } })
+        secondary.addView(note("ASR check: tap, then read this sentence aloud: \"The quick brown fox jumps over the lazy dog near the harbor.\""))
+        secondary.addView(btn("Run ASR check (10 s recording)") { runAsrCheck() })
+        secondary.addView(btn("Live ears on/off (streaming partials)") { toggleLiveEars() })
 
         // ---- Ambient + memory ----
-        root.addView(title("5. Always-listening + memory"))
-        root.addView(note("Mic → Silero VAD → VoxNexus → transcript text only. Audio is discarded. Persistent notification with Pause/Stop."))
-        root.addView(row(
+        secondary.addView(title("5. Always-listening + memory"))
+        secondary.addView(note("Mic → Silero VAD → ears → transcript text only. Audio is discarded. Persistent notification with Pause/Stop."))
+        secondary.addView(row(
             btn("Start ambient") { startAmbient() },
             btn("Pause") { serviceAction(AmbientService.ACTION_PAUSE) },
             btn("Resume") { serviceAction(AmbientService.ACTION_RESUME) },
             btn("Stop") { serviceAction(AmbientService.ACTION_STOP) },
         ))
-        root.addView(row(
+        secondary.addView(row(
             btn("Retention 7 days") { Store.setRetentionDays(this, 7); log("Retention 7 days"); refreshStatus() },
             btn("Retention 30 days") { Store.setRetentionDays(this, 30); log("Retention 30 days"); refreshStatus() },
             btn("Retention forever") { Store.setRetentionDays(this, 0); log("Retention forever"); refreshStatus() },
         ))
-        root.addView(btn("Delete all transcripts") { Store.deleteAll(this); log("All transcripts deleted"); refreshStatus() })
-        root.addView(btn("Show recent transcripts") {
+        secondary.addView(btn("Delete all transcripts") { Store.deleteAll(this); log("All transcripts deleted"); refreshStatus() })
+        secondary.addView(btn("Show recent transcripts") {
             val segs = Store.all(this).takeLast(15)
             log(if (segs.isEmpty()) "(no transcripts yet)" else segs.joinToString("\n") { "[${it.source}] ${it.text}" })
         })
-        root.addView(btn("Embed transcripts (batch, bge-small CPU)") {
+        secondary.addView(btn("Embed transcripts (batch, bge-small CPU)") {
             scope.launch {
                 runCatching { Engine.embedMissing(this@MainActivity) { log(it) } }
                     .onFailure { log("Embed FAILED: ${it.message}") }
@@ -175,8 +162,8 @@ class MainActivity : ComponentActivity() {
             hint = "Search memory: what did we say about…"
             setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
         }
-        root.addView(searchInput)
-        root.addView(btn("Search memory") {
+        secondary.addView(searchInput)
+        secondary.addView(btn("Search memory") {
             val q = searchInput.text.toString().trim(); if (q.isEmpty()) return@btn
             scope.launch {
                 runCatching {
@@ -185,7 +172,7 @@ class MainActivity : ComponentActivity() {
                 }.onFailure { log("Search FAILED: ${it.message}") }
             }
         })
-        root.addView(btn("Battery report (ambient session)") {
+        secondary.addView(btn("Battery report (ambient session)") {
             log("Battery: " + Diagnostics.batteryReport(this).toString(2))
         })
 
@@ -193,7 +180,9 @@ class MainActivity : ComponentActivity() {
         logView = TextView(this).apply { textSize = 13f; setTextColor(Color.rgb(200, 230, 200)); setTextIsSelectable(true) }
         root.addView(logView)
         refreshStatus()
-        log("Ready. Step 1: download Qwen + embedder. Step 2: run diagnostics. Then ears + ambient.")
+        val saved = getSharedPreferences("spike", MODE_PRIVATE).getString("lastResultJson", null)
+        if (saved != null) { sendBtn.isEnabled = true; bigStatus.text = "Last test result is saved. Tap Send result, or Run test to redo it." }
+        log("Ready. Tap Run test.")
     }
 
     private fun log(s: String) {
@@ -235,29 +224,88 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun downloadEars(token: String) {
-        scope.launch {
-            val base = "https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1/resolve/main/int8/"
-            for (f in Ears.FILES) {
-                log("Downloading ears/$f…")
-                val r = runCatching {
-                    Downloader.download(base + f, File(Store.earsDir(this@MainActivity), f), token) { d, t ->
-                        if (t > 0) log("  $f ${d * 100 / t}%")
-                    }
+    private fun setProgress(pct: Int, msg: String) {
+        runOnUiThread { progressBar.progress = pct.coerceIn(0, 100); bigStatus.text = "$msg  ($pct%)" }
+    }
+
+    private suspend fun ensureModel(spec: Models.Spec, from: Int, to: Int, plain: String) {
+        if (Models.installed(this, spec)) { setProgress(to, "$plain already on the phone"); return }
+        setProgress(from, "Downloading $plain (${spec.approxGb})… keep Wi-Fi on")
+        Downloader.download(spec.url, Models.file(this, spec)) { done, total ->
+            if (total > 0) setProgress(from + ((to - from) * done / total).toInt(),
+                "Downloading $plain… ${done / 1_000_000} of ${total / 1_000_000} MB")
+        }
+        log("$plain installed")
+    }
+
+    private suspend fun downloadEarsSuspend(from: Int, to: Int) {
+        if (Ears.installed(this)) { setProgress(to, "Ears already on the phone"); return }
+        val n = Ears.REMOTE.size
+        Ears.REMOTE.forEachIndexed { i, (url, name) ->
+            val f = File(Store.earsDir(this), name)
+            if (!(f.exists() && f.length() > 100)) {
+                setProgress(from + (to - from) * i / n, "Downloading ears (${i + 1} of $n)…")
+                Downloader.download(url, f) { done, total ->
+                    if (total > 0) setProgress(from + ((to - from) * (i + done.toDouble() / total) / n).toInt(), "Downloading ears…")
                 }
-                if (r.isFailure) { log("Ears download FAILED $f: ${r.exceptionOrNull()?.message}"); refreshStatus(); return@launch }
             }
-            log("Downloading silero_vad.onnx…")
-            runCatching {
-                Downloader.download(
-                    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
-                    File(Store.earsDir(this@MainActivity), "silero_vad.onnx"),
-                ) { _, _ -> }
-            }.onFailure { log("Silero download FAILED: ${it.message}") }
-            log("Ears installed: ${Ears.installed(this@MainActivity)}")
-            refreshStatus()
+        }
+        Ears.markInstalled(this)
+        log("Ears installed: ${Ears.LABEL}")
+    }
+
+    private fun runTest() {
+        if (testRunning) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingTestAfterPerm = true
+            bigStatus.text = "Allow the microphone — the test asks you to read one sentence near the end."
+            permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            return
+        }
+        startTest()
+    }
+
+    private fun startTest() {
+        if (testRunning) return
+        testRunning = true; diagLines = 0
+        runBtn.isEnabled = false; sendBtn.isEnabled = false
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        scope.launch {
+            try {
+                ensureModel(Models.QWEN, 0, 55, "the brain")
+                ensureModel(Models.EMBED, 55, 58, "the memory helper")
+                downloadEarsSuspend(58, 63)
+                setProgress(63, "Testing the brain on this phone's chips… a few minutes, just leave it")
+                lastDiag = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN) { line ->
+                    log(line); setProgress(63 + 27 * diagStep(line) / 10, "Testing the brain… $line")
+                }
+                setProgress(90, "Ears next — get ready to read one sentence aloud")
+                asrResult = runCatching { doAsrCheck() }.getOrElse {
+                    log("ASR check skipped/failed: ${it.message}")
+                    JSONObject().put("status", "failed").put("error", it.message)
+                        .put("earsModel", Ears.LABEL).put("voxnexusTested", false)
+                }
+                setProgress(100, "Done. Tap Send result.")
+                val verdict = lastDiag?.optString("verdict") ?: ""
+                bigStatus.text = "Done. $verdict
+Tap Send result."
+                getSharedPreferences("spike", MODE_PRIVATE).edit()
+                    .putString("lastResultJson", buildExport().toString()).apply()
+                sendBtn.isEnabled = true
+            } catch (e: Exception) {
+                log("Test stopped: ${e.javaClass.simpleName}: ${e.message}")
+                bigStatus.text = "Stopped: ${e.message}
+Tap Run test again — downloads pick up where they left off."
+            } finally {
+                testRunning = false; runBtn.isEnabled = true
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                refreshStatus()
+            }
         }
     }
+
+    private var diagLines = 0
+    private fun diagStep(line: String): Int { if (line.startsWith("==")) diagLines++; return diagLines.coerceAtMost(10) }
 
     private fun runDiag() {
         if (!Models.installed(this, selectedBrain)) { log("Download ${selectedBrain.label} first."); return }
@@ -270,22 +318,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun exportJson() {
+    private fun buildExport(): JSONObject {
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v1")
+        root.put("spike", "llama-bro-spike v2 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))
         root.put("asrCheck", asrResult ?: JSONObject().put("status", "not run"))
+        root.put("earsModel", Ears.LABEL)
+        root.put("voxnexusTested", false)
         root.put("battery", Diagnostics.batteryReport(this))
         root.put("transcriptCount", Store.all(this).size)
-        val text = root.toString(2)
+        return root
+    }
+
+    private fun exportJson() {
+        val saved = getSharedPreferences("spike", MODE_PRIVATE).getString("lastResultJson", null)
+        val text = if (lastDiag == null && saved != null) saved else buildExport().toString(2)
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Llama Bro Spike diagnostics")
+            putExtra(Intent.EXTRA_SUBJECT, "Llama Bro Spike result")
             putExtra(Intent.EXTRA_TEXT, text)
         }
-        startActivity(Intent.createChooser(send, "Send diagnostics JSON"))
+        startActivity(Intent.createChooser(send, "Send result"))
     }
 
     private fun loadChat() {
@@ -351,40 +406,52 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runAsrCheck() {
-        if (!Ears.installed(this)) { log("Install ears first (token download or import)."); return }
+        if (!Ears.installed(this)) { log("Ears not installed yet — Run test downloads them."); return }
         if (!ensurePerms()) { log("Grant microphone permission, then tap again."); return }
+        scope.launch { runCatching { asrResult = doAsrCheck() }.onFailure { log("ASR check FAILED: ${it.message}") }; refreshStatus() }
+    }
+
+    private suspend fun doAsrCheck(): JSONObject {
+        check(Ears.installed(this)) { "ears not installed" }
         val reference = "The quick brown fox jumps over the lazy dog near the harbor"
-        log("Recording 10 s — read: \"$reference\"")
-        scope.launch(Dispatchers.Default) {
-            runCatching {
-                val rec = Ears.recognizer(this@MainActivity)
-                try {
-                    val stream = rec.createStream()
-                    val t0 = System.currentTimeMillis()
-                    var firstPartialMs = -1L
-                    var partial = ""
-                    val ok = recordPcm(10) { chunk ->
-                        stream.acceptWaveform(chunk, 16000)
-                        while (rec.isReady(stream)) rec.decode(stream)
-                        val t = rec.getResult(stream).text
-                        if (t.isNotBlank() && firstPartialMs < 0) firstPartialMs = System.currentTimeMillis() - t0
-                        if (t != partial) { partial = t; log("  partial: $t") }
-                    }
-                    check(ok) { "microphone failed to initialize" }
-                    stream.inputFinished()
+        return withContext(Dispatchers.Default) {
+            val rec = Ears.recognizer(this@MainActivity)
+            try {
+                val stream = rec.createStream()
+                runOnUiThread { bigStatus.text = "READ THIS ALOUD NOW:
+\"$reference\"" }
+                log("Recording 10 s — read: \"$reference\"")
+                val t0 = System.currentTimeMillis()
+                var firstPartialMs = -1L
+                var partial = ""
+                val ok = recordPcm(10) { chunk ->
+                    stream.acceptWaveform(chunk, 16000)
                     while (rec.isReady(stream)) rec.decode(stream)
-                    val finalText = rec.getResult(stream).text.trim()
-                    stream.release()
-                    val wer = Diagnostics.wer(reference, finalText)
-                    asrResult = JSONObject()
-                        .put("reference", reference).put("hypothesis", finalText)
-                        .put("wer", wer).put("firstPartialMs", firstPartialMs)
-                        .put("passFirstWord1500ms", firstPartialMs in 0..1500)
-                    log("ASR final: \"$finalText\"\nWER ${(wer * 100).toInt()}% · first partial ${firstPartialMs} ms (kill line 1500 ms)")
-                    if (finalText.isNotBlank()) Store.add(this@MainActivity, finalText, "asr-check")
-                } finally { rec.release() }
-            }.onFailure { log("ASR check FAILED: ${it.message}") }
-            withContext(Dispatchers.Main) { refreshStatus() }
+                    val txt = rec.getResult(stream).text
+                    if (txt.isNotBlank() && firstPartialMs < 0) firstPartialMs = System.currentTimeMillis() - t0
+                    if (txt != partial) {
+                        partial = txt; log("  partial: $txt")
+                        val left = 10 - ((System.currentTimeMillis() - t0) / 1000).toInt()
+                        runOnUiThread { bigStatus.text = "Keep reading ($left s):
+\"$reference\"
+Heard: $txt" }
+                    }
+                }
+                check(ok) { "microphone failed to initialize" }
+                stream.inputFinished()
+                while (rec.isReady(stream)) rec.decode(stream)
+                val finalText = rec.getResult(stream).text.trim()
+                stream.release()
+                val wer = Diagnostics.wer(reference, finalText)
+                log("ASR final: \"$finalText\"
+WER ${(wer * 100).toInt()}% · first partial ${firstPartialMs} ms (kill line 1500 ms)")
+                if (finalText.isNotBlank()) Store.add(this@MainActivity, finalText, "asr-check")
+                JSONObject()
+                    .put("reference", reference).put("hypothesis", finalText)
+                    .put("wer", wer).put("firstPartialMs", firstPartialMs)
+                    .put("passFirstWord1500ms", firstPartialMs in 0..1500)
+                    .put("earsModel", Ears.LABEL).put("voxnexusTested", false)
+            } finally { rec.release() }
         }
     }
 
@@ -426,7 +493,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startAmbient() {
-        if (!Ears.installed(this)) { log("Install ears first — ambient needs VoxNexus + Silero."); return }
+        if (!Ears.installed(this)) { log("Install ears first (Run test does it, or More options > Download ears)."); return }
         if (!ensurePerms()) { log("Grant microphone + notification permission, then tap Start ambient again."); return }
         ContextCompat.startForegroundService(this, Intent(this, AmbientService::class.java))
         log("Ambient starting. Notification shows listening state; Pause/Stop there or here.")
