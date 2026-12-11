@@ -13,13 +13,15 @@ object Downloader {
      * Range request when the server allows it. Fails loudly; never leaves a
      * partial file as installed. No accounts, no tokens.
      */
-    suspend fun download(url: String, dest: File, onProgress: (Long, Long) -> Unit) =
+    suspend fun download(url: String, dest: File, token: String? = null, onProgress: (Long, Long) -> Unit) =
         withContext(Dispatchers.IO) {
             val part = File(dest.parentFile, dest.name + ".part")
             val resumeFrom = if (part.exists()) part.length() else 0L
             var conn = URL(url).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
             if (resumeFrom > 0) conn.setRequestProperty("Range", "bytes=$resumeFrom-")
+            if (!token.isNullOrBlank() && url.contains("huggingface.co"))
+                conn.setRequestProperty("Authorization", "Bearer $token")
             conn.connectTimeout = 30_000; conn.readTimeout = 60_000
             var hops = 0
             while (conn.responseCode in 301..308 && hops < 6) {
@@ -28,6 +30,8 @@ object Downloader {
                 conn = URL(loc).openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = false
                 if (resumeFrom > 0) conn.setRequestProperty("Range", "bytes=$resumeFrom-")
+                if (!token.isNullOrBlank() && loc.contains("huggingface.co"))
+                    conn.setRequestProperty("Authorization", "Bearer $token")
                 conn.connectTimeout = 30_000; conn.readTimeout = 60_000
                 hops++
             }
