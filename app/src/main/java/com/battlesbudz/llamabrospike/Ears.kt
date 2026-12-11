@@ -2,30 +2,53 @@ package com.battlesbudz.llamabrospike
 
 import android.content.Context
 import com.k2fsa.sherpa.onnx.*
+import org.json.JSONArray
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
- * Ears STAND-IN: sherpa-onnx streaming Zipformer English 20M (int8), Apache-2.0,
- * public download, no account/token. VoxNexus-24M weights are gated behind a
- * Hugging Face click-through + token, so VoxNexus itself is NOT tested by this
- * spike; this same-class streaming Zipformer keeps the ears test meaningful.
+ * Ears: VoxNexus-ASR-en-24M-v1 int8 ONNX via sherpa-onnx + Silero VAD.
+ * Weights are gated (Community License 1.0): Battles accepts once in the
+ * browser, the app grabs his token from the clipboard on return, downloads
+ * with it, and never asks again. Token stays on this phone, sent only to
+ * huggingface.co.
  */
 object Ears {
-    const val LABEL = "sherpa-onnx streaming Zipformer EN 20M int8 (Apache-2.0 stand-in; VoxNexus gated/untested)"
+    const val LABEL = "VoxNexus-ASR-en-24M-v1 int8 (24M streaming Zipformer2)"
+    const val REPO = "voxnexusai/VoxNexus-ASR-en-24M-v1"
+    const val LICENSE_URL = "https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1"
+    const val TOKEN_URL = "https://huggingface.co/settings/tokens/new?tokenType=read&tokenName=llama-bro-spike"
     val FILES = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
-    private const val BASE = "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/resolve/main/"
-    val REMOTE = listOf(
-        BASE + "encoder-epoch-99-avg-1.int8.onnx" to "encoder.onnx",
-        BASE + "decoder-epoch-99-avg-1.int8.onnx" to "decoder.onnx",
-        BASE + "joiner-epoch-99-avg-1.int8.onnx" to "joiner.onnx",
-        BASE + "tokens.txt" to "tokens.txt",
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" to "silero_vad.onnx",
-    )
     private fun marker(ctx: Context) = File(Store.earsDir(ctx), "ears-model.txt")
     fun installed(ctx: Context): Boolean =
-        marker(ctx).let { it.exists() && it.readText().contains("zipformer-en-20M") } &&
+        marker(ctx).let { it.exists() && it.readText().contains("voxnexus") } &&
             (FILES + "silero_vad.onnx").all { File(Store.earsDir(ctx), it).let { f -> f.exists() && f.length() > 100 } }
-    fun markInstalled(ctx: Context) { marker(ctx).writeText("zipformer-en-20M\n$LABEL\n") }
+    fun markInstalled(ctx: Context) { marker(ctx).writeText("voxnexus-en-24M\n$LABEL\n") }
+
+    /** Ask HF (with token) where the int8 transducer files live; no guessed paths. */
+    fun discoverRemote(token: String): List<Pair<String, String>> {
+        val conn = URL("https://huggingface.co/api/models/$REPO/tree/main?recursive=true")
+            .openConnection() as HttpURLConnection
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.connectTimeout = 30_000; conn.readTimeout = 30_000
+        if (conn.responseCode !in 200..299) {
+            val c = conn.responseCode; conn.disconnect()
+            throw IllegalStateException("Hugging Face said HTTP $c listing VoxNexus files" +
+                if (c == 401 || c == 403) " — license not accepted yet, or token wrong" else "")
+        }
+        val paths = JSONArray(conn.inputStream.bufferedReader().readText())
+        conn.disconnect()
+        val all = (0 until paths.length()).map { paths.getJSONObject(it).optString("path") }
+        fun pick(name: String): String {
+            val cands = all.filter { it.substringAfterLast('/') == name }
+            return cands.firstOrNull { it.contains("int8") } ?: cands.firstOrNull()
+                ?: throw IllegalStateException("VoxNexus repo has no $name (saw: ${all.take(20)})")
+        }
+        return FILES.map { name ->
+            "https://huggingface.co/$REPO/resolve/main/" + pick(name) to name
+        } + ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" to "silero_vad.onnx")
+    }
 
     fun recognizer(ctx: Context): OnlineRecognizer {
         val dir = Store.earsDir(ctx)
@@ -40,7 +63,7 @@ object Ears {
                 tokens = File(dir, "tokens.txt").absolutePath,
                 numThreads = 2,
                 provider = "cpu",
-                modelType = "zipformer",
+                modelType = "zipformer2",
             ),
             endpointConfig = EndpointConfig(
                 rule1 = EndpointRule(false, 2.4f, 0f),
