@@ -6,7 +6,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioFormat
@@ -294,7 +293,7 @@ class MainActivity : ComponentActivity() {
         if (gateStep == 0) {
             gateStep = 1
             gateBtn.text = "Create token — tap Copy there, then come back"
-            bigStatus.text = "1) Accept the VoxNexus license on the page that opens (sign in if asked, pick Evaluation or Personal)."+NL+
+            bigStatus.text = "1) Accept the VoxNexus license on the page that opens (sign in if asked, pick Evaluation or Personal).\n" +
                 "2) Come back here and tap the button again to make a token."
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Ears.LICENSE_URL)))
         } else {
@@ -339,7 +338,7 @@ class MainActivity : ComponentActivity() {
                 if (!Ears.installed(this@MainActivity) && savedToken() == null) {
                     testRunning = false
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    showGate("One-time step: VoxNexus ears need their free license accepted."+NL+"Tap the button, accept, come back. Then the test runs itself.")
+                    showGate("One-time step: VoxNexus ears need their free license accepted.\nTap the button, accept, come back. Then the test runs itself.")
                     return@launch
                 }
                 ensureModel(Models.QWEN, 0, 55, "the brain")
@@ -365,7 +364,7 @@ class MainActivity : ComponentActivity() {
                 log("Test stopped: ${e.javaClass.simpleName}: ${e.message}")
                 if ((e.message ?: "").contains("401") || (e.message ?: "").contains("403")) {
                     getSharedPreferences("spike", MODE_PRIVATE).edit().remove("hfToken").apply()
-                    showGate("Hugging Face refused that token — license may not be accepted yet."+NL+"Tap the button and run through it once more.")
+                    showGate("Hugging Face refused that token — license may not be accepted yet.\nTap the button and run through it once more.")
                     return@launch
                 }
                 bigStatus.text = "Stopped: ${e.message}\nTap Run test again — downloads pick up where they left off."
