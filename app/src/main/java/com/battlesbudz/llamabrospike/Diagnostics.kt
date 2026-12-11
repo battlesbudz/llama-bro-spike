@@ -22,7 +22,7 @@ object Diagnostics {
         "TTFT <= 2000 ms at ~2k-token prompt",
         "Tool selection within ~10 points of current Faraday (mini-eval here; compare in report)",
         "Tool-call validity >= 90% on scripted set",
-        "VoxNexus first word <= 1500 ms; WER on Battles's voice not materially worse than current path",
+        "Ears stand-in (public Zipformer 20M; VoxNexus gated/untested) first word <= 1500 ms; WER on Battles's voice",
         "Ambient battery <= 3%/hour screen-off",
         "Phase 0 kill: NPU+GPU wrong output AND CPU decode < 10 tok/s on 4B-class brain",
     )
