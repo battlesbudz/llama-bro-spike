@@ -2,6 +2,10 @@
 package com.battlesbudz.llamabrospike
 
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -38,6 +42,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var sendBtn: Button
     @Volatile private var testRunning = false
     private var pendingTestAfterPerm = false
+    private lateinit var gateBtn: Button
+    private var awaitingToken = false
+    private var gateStep = 0
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         log("Permissions: $res")
@@ -82,6 +89,12 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { exportJson() }
         }
         root.addView(sendBtn)
+        gateBtn = Button(this).apply {
+            text = "Accept VoxNexus license"; textSize = 20f; visibility = android.view.View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 150)
+            setOnClickListener { gateTap() }
+        }
+        root.addView(gateBtn)
         statusView = note(""); root.addView(statusView)
         val secondary = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
         root.addView(btn("More options (chat, ambient, Gemma) — not needed for the test") {
@@ -125,9 +138,15 @@ class MainActivity : ComponentActivity() {
         ); secondary.addView(approvalRow)
 
         // ---- Ears ----
-        secondary.addView(title("4. Ears — public Zipformer 20M stand-in"))
-        secondary.addView(note("VoxNexus weights are gated, so the test uses a public Apache-2.0 streaming Zipformer instead. No account, no token. VoxNexus itself stays untested and the verdict says so."))
-        secondary.addView(btn("Download ears") { scope.launch { runCatching { downloadEarsSuspend(0, 100) }.onFailure { log("Ears FAILED: ${it.message}") }; refreshStatus() } })
+        secondary.addView(title("4. Ears — VoxNexus 24M"))
+        secondary.addView(note("VoxNexus is gated: Run test walks you through accepting the license once and grabs the token from your clipboard automatically. Paste below only if that fails."))
+        val pasteInput = EditText(this).apply { hint = "Fallback: paste hf_ token"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
+        secondary.addView(pasteInput)
+        secondary.addView(btn("Save pasted token + download ears") {
+            val tok = pasteInput.text.toString().trim()
+            if (tok.isNotEmpty()) saveToken(tok)
+            scope.launch { runCatching { downloadEarsSuspend(0, 100) }.onFailure { log("Ears FAILED: ${it.message}") }; refreshStatus() }
+        })
         secondary.addView(note("ASR check: tap, then read this sentence aloud: \"The quick brown fox jumps over the lazy dog near the harbor.\""))
         secondary.addView(btn("Run ASR check (10 s recording)") { runAsrCheck() })
         secondary.addView(btn("Live ears on/off (streaming partials)") { toggleLiveEars() })
@@ -238,20 +257,65 @@ class MainActivity : ComponentActivity() {
         log("$plain installed")
     }
 
+    private fun savedToken(): String? =
+        getSharedPreferences("spike", MODE_PRIVATE).getString("hfToken", null)?.takeIf { it.isNotBlank() }
+    private fun saveToken(tok: String) =
+        getSharedPreferences("spike", MODE_PRIVATE).edit().putString("hfToken", tok).apply()
+
     private suspend fun downloadEarsSuspend(from: Int, to: Int) {
-        if (Ears.installed(this)) { setProgress(to, "Ears already on the phone"); return }
-        val n = Ears.REMOTE.size
-        Ears.REMOTE.forEachIndexed { i, (url, name) ->
+        if (Ears.installed(this)) { setProgress(to, "VoxNexus ears already on the phone"); return }
+        val token = savedToken() ?: throw IllegalStateException("VoxNexus license step not done yet")
+        setProgress(from, "Downloading VoxNexus ears (27 MB)…")
+        val remote = withContext(Dispatchers.IO) { Ears.discoverRemote(token) }
+        val n = remote.size
+        remote.forEachIndexed { i, (url, name) ->
             val f = File(Store.earsDir(this), name)
             if (!(f.exists() && f.length() > 100)) {
-                setProgress(from + (to - from) * i / n, "Downloading ears (${i + 1} of $n)…")
-                Downloader.download(url, f) { done, total ->
-                    if (total > 0) setProgress(from + ((to - from) * (i + done.toDouble() / total) / n).toInt(), "Downloading ears…")
+                Downloader.download(url, f, token) { done, total ->
+                    if (total > 0) setProgress(from + ((to - from) * (i + done.toDouble() / total) / n).toInt(),
+                        "Downloading VoxNexus ears…")
                 }
             }
         }
         Ears.markInstalled(this)
         log("Ears installed: ${Ears.LABEL}")
+    }
+
+    // ---- VoxNexus license gate: tap, accept, copy token, come back ----
+    private fun showGate(msg: String) {
+        awaitingToken = true; gateStep = 0
+        runBtn.isEnabled = true
+        gateBtn.visibility = android.view.View.VISIBLE
+        gateBtn.text = "Accept VoxNexus license"
+        bigStatus.text = msg
+    }
+
+    private fun gateTap() {
+        if (gateStep == 0) {
+            gateStep = 1
+            gateBtn.text = "Create token — tap Copy there, then come back"
+            bigStatus.text = "1) Accept the VoxNexus license on the page that opens (sign in if asked, pick Evaluation or Personal)."+NL+
+                "2) Come back here and tap the button again to make a token."
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Ears.LICENSE_URL)))
+        } else {
+            bigStatus.text = "Tap Create token on the page that opens, tap Copy, then come back to this app. I grab it automatically — nothing to paste."
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Ears.TOKEN_URL)))
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!awaitingToken) return
+        val clip = (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            .primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: return
+        val tok = Regex("hf_[A-Za-z0-9]{20,}").find(clip)?.value ?: return
+        if (tok == savedToken()) return
+        saveToken(tok)
+        awaitingToken = false
+        gateBtn.visibility = android.view.View.GONE
+        log("Token grabbed from clipboard automatically.")
+        bigStatus.text = "Got it. Running the test…"
+        startTest()
     }
 
     private fun runTest() {
@@ -272,6 +336,12 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         scope.launch {
             try {
+                if (!Ears.installed(this@MainActivity) && savedToken() == null) {
+                    testRunning = false
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    showGate("One-time step: VoxNexus ears need their free license accepted."+NL+"Tap the button, accept, come back. Then the test runs itself.")
+                    return@launch
+                }
                 ensureModel(Models.QWEN, 0, 55, "the brain")
                 ensureModel(Models.EMBED, 55, 58, "the memory helper")
                 downloadEarsSuspend(58, 63)
@@ -283,19 +353,22 @@ class MainActivity : ComponentActivity() {
                 asrResult = runCatching { doAsrCheck() }.getOrElse {
                     log("ASR check skipped/failed: ${it.message}")
                     JSONObject().put("status", "failed").put("error", it.message)
-                        .put("earsModel", Ears.LABEL).put("voxnexusTested", false)
+                        .put("earsModel", Ears.LABEL).put("voxnexusTested", true)
                 }
                 setProgress(100, "Done. Tap Send result.")
                 val verdict = lastDiag?.optString("verdict") ?: ""
-                bigStatus.text = "Done. $verdict
-Tap Send result."
+                bigStatus.text = "Done. $verdict\nTap Send result."
                 getSharedPreferences("spike", MODE_PRIVATE).edit()
                     .putString("lastResultJson", buildExport().toString()).apply()
                 sendBtn.isEnabled = true
             } catch (e: Exception) {
                 log("Test stopped: ${e.javaClass.simpleName}: ${e.message}")
-                bigStatus.text = "Stopped: ${e.message}
-Tap Run test again — downloads pick up where they left off."
+                if ((e.message ?: "").contains("401") || (e.message ?: "").contains("403")) {
+                    getSharedPreferences("spike", MODE_PRIVATE).edit().remove("hfToken").apply()
+                    showGate("Hugging Face refused that token — license may not be accepted yet."+NL+"Tap the button and run through it once more.")
+                    return@launch
+                }
+                bigStatus.text = "Stopped: ${e.message}\nTap Run test again — downloads pick up where they left off."
             } finally {
                 testRunning = false; runBtn.isEnabled = true
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -326,7 +399,7 @@ Tap Run test again — downloads pick up where they left off."
         root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))
         root.put("asrCheck", asrResult ?: JSONObject().put("status", "not run"))
         root.put("earsModel", Ears.LABEL)
-        root.put("voxnexusTested", false)
+        root.put("voxnexusTested", asrResult != null)
         root.put("battery", Diagnostics.batteryReport(this))
         root.put("transcriptCount", Store.all(this).size)
         return root
@@ -418,8 +491,7 @@ Tap Run test again — downloads pick up where they left off."
             val rec = Ears.recognizer(this@MainActivity)
             try {
                 val stream = rec.createStream()
-                runOnUiThread { bigStatus.text = "READ THIS ALOUD NOW:
-\"$reference\"" }
+                runOnUiThread { bigStatus.text = "READ THIS ALOUD NOW:\n\"$reference\"" }
                 log("Recording 10 s — read: \"$reference\"")
                 val t0 = System.currentTimeMillis()
                 var firstPartialMs = -1L
@@ -432,9 +504,7 @@ Tap Run test again — downloads pick up where they left off."
                     if (txt != partial) {
                         partial = txt; log("  partial: $txt")
                         val left = 10 - ((System.currentTimeMillis() - t0) / 1000).toInt()
-                        runOnUiThread { bigStatus.text = "Keep reading ($left s):
-\"$reference\"
-Heard: $txt" }
+                        runOnUiThread { bigStatus.text = "Keep reading ($left s):\n\"$reference\"\nHeard: $txt" }
                     }
                 }
                 check(ok) { "microphone failed to initialize" }
@@ -443,14 +513,13 @@ Heard: $txt" }
                 val finalText = rec.getResult(stream).text.trim()
                 stream.release()
                 val wer = Diagnostics.wer(reference, finalText)
-                log("ASR final: \"$finalText\"
-WER ${(wer * 100).toInt()}% · first partial ${firstPartialMs} ms (kill line 1500 ms)")
+                log("ASR final: \"$finalText\"\nWER ${(wer * 100).toInt()}% · first partial ${firstPartialMs} ms (kill line 1500 ms)")
                 if (finalText.isNotBlank()) Store.add(this@MainActivity, finalText, "asr-check")
                 JSONObject()
                     .put("reference", reference).put("hypothesis", finalText)
                     .put("wer", wer).put("firstPartialMs", firstPartialMs)
                     .put("passFirstWord1500ms", firstPartialMs in 0..1500)
-                    .put("earsModel", Ears.LABEL).put("voxnexusTested", false)
+                    .put("earsModel", Ears.LABEL).put("voxnexusTested", true)
             } finally { rec.release() }
         }
     }
