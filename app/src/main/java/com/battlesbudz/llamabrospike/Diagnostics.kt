@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.BatteryManager
 import android.os.Build
 import com.suhel.llamabro.DeviceKind
+import com.suhel.llamabro.conversation
 import kotlinx.coroutines.flow.collect
 import org.json.JSONArray
 import org.json.JSONObject
@@ -139,7 +140,7 @@ object Diagnostics {
             val chat2 = m.conversation { defaults { reasoning { enableThinking = false } } }
             while (true) {
                 prompt += filler
-                val n = runCatching { chat2.countTokens(prompt + " Question: what was loaded on the ferry? Answer in five words.") }.getOrDefault(-1)
+                val n = runCatching<Int> { chat2.countTokens(prompt + " Question: what was loaded on the ferry? Answer in five words.") }.getOrDefault(-1)
                 if (n >= 2000 || prompt.length > 20000) { out.put("ttftPromptTokens", n); break }
             }
             val ttftRun = Engine.streamSend(chat2, prompt + " Question: what was loaded on the ferry? Answer in five words.", maxTokens = 32, temperature = 0f)
