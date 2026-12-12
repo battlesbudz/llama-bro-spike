@@ -8,10 +8,12 @@ import android.content.Intent
 import android.net.Uri
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
+import android.text.InputType
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.*
@@ -39,11 +41,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var runBtn: Button
     private lateinit var sendBtn: Button
+    private lateinit var gateScroll: ScrollView
     @Volatile private var testRunning = false
     private var pendingTestAfterPerm = false
     private lateinit var gateBtn: Button
-    private var awaitingToken = false
-    private var gateStep = 0
+    private lateinit var licenseConfirmBtn: Button
+    private lateinit var reopenLicenseBtn: Button
+    private lateinit var tokenInput: EditText
+    private lateinit var saveTokenBtn: Button
+    private var gateState = GateState()
+    private var lastClipboardFeedback: String? = null
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         log("Permissions: $res")
@@ -52,8 +59,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        gateState = loadGateState()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(28, 28, 28, 28) }
         val scroll = ScrollView(this)
+        gateScroll = scroll
         scroll.addView(root)
         setContentView(scroll)
 
@@ -70,9 +79,9 @@ class MainActivity : ComponentActivity() {
             views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
 
-        root.addView(TextView(this).apply { text = "Llama Bro Spike"; textSize = 26f; setTextColor(Color.WHITE) })
+        root.addView(TextView(this).apply { text = "Llama Bro Spike v3"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "Tap Run test. First run downloads about 2.8 GB on Wi-Fi; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v3 · Tap Run test. First run downloads about 2.8 GB on Wi-Fi; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -88,12 +97,39 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { exportJson() }
         }
         root.addView(sendBtn)
+        val gateArea = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(gateArea)
         gateBtn = Button(this).apply {
             text = "Accept VoxNexus license"; textSize = 20f; visibility = android.view.View.GONE
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 150)
             setOnClickListener { gateTap() }
         }
-        root.addView(gateBtn)
+        gateArea.addView(gateBtn)
+        licenseConfirmBtn = Button(this).apply {
+            text = "I accepted the license"; visibility = android.view.View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnClickListener { confirmLicense() }
+        }
+        gateArea.addView(licenseConfirmBtn)
+        tokenInput = EditText(this).apply {
+            hint = "Paste Hugging Face hf_ token"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+            singleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            visibility = android.view.View.GONE
+        }
+        gateArea.addView(tokenInput)
+        saveTokenBtn = Button(this).apply {
+            text = "Save token"; visibility = android.view.View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnClickListener { captureToken(tokenInput.text.toString(), "paste") }
+        }
+        gateArea.addView(saveTokenBtn)
+        reopenLicenseBtn = Button(this).apply {
+            text = "Re-open license page"; visibility = android.view.View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnClickListener { openLicensePage(reopen = true) }
+        }
+        gateArea.addView(reopenLicenseBtn)
         statusView = note(""); root.addView(statusView)
         val secondary = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
         root.addView(btn("More options (chat, ambient, Gemma) — not needed for the test") {
@@ -138,14 +174,7 @@ class MainActivity : ComponentActivity() {
 
         // ---- Ears ----
         secondary.addView(title("4. Ears — VoxNexus 24M"))
-        secondary.addView(note("VoxNexus is gated: Run test walks you through accepting the license once and grabs the token from your clipboard automatically. Paste below only if that fails."))
-        val pasteInput = EditText(this).apply { hint = "Fallback: paste hf_ token"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
-        secondary.addView(pasteInput)
-        secondary.addView(btn("Save pasted token + download ears") {
-            val tok = pasteInput.text.toString().trim()
-            if (tok.isNotEmpty()) saveToken(tok)
-            scope.launch { runCatching { downloadEarsSuspend(0, 100) }.onFailure { log("Ears FAILED: ${it.message}") }; refreshStatus() }
-        })
+        secondary.addView(note("VoxNexus license and token setup are handled in the main Run test flow."))
         secondary.addView(note("ASR check: tap, then read this sentence aloud: \"The quick brown fox jumps over the lazy dog near the harbor.\""))
         secondary.addView(btn("Run ASR check (10 s recording)") { runAsrCheck() })
         secondary.addView(btn("Live ears on/off (streaming partials)") { toggleLiveEars() })
@@ -198,8 +227,16 @@ class MainActivity : ComponentActivity() {
         logView = TextView(this).apply { textSize = 13f; setTextColor(Color.rgb(200, 230, 200)); setTextIsSelectable(true) }
         root.addView(logView)
         refreshStatus()
+        val restoringGate = gateState.started && !Ears.installed(this) && savedToken() == null
+        if (restoringGate) {
+            renderGate("Resuming where you left off: ${gateLocation()}.")
+            log("Gate restored: ${gateLocation()}.")
+        }
         val saved = getSharedPreferences("spike", MODE_PRIVATE).getString("lastResultJson", null)
-        if (saved != null) { sendBtn.isEnabled = true; bigStatus.text = "Last test result is saved. Tap Send result, or Run test to redo it." }
+        if (saved != null) {
+            sendBtn.isEnabled = true
+            if (!restoringGate) bigStatus.text = "Last test result is saved. Tap Send result, or Run test to redo it."
+        }
         log("Ready. Tap Run test.")
     }
 
@@ -258,8 +295,33 @@ class MainActivity : ComponentActivity() {
 
     private fun savedToken(): String? =
         getSharedPreferences("spike", MODE_PRIVATE).getString("hfToken", null)?.takeIf { it.isNotBlank() }
-    private fun saveToken(tok: String) =
-        getSharedPreferences("spike", MODE_PRIVATE).edit().putString("hfToken", tok).apply()
+
+    private fun loadGateState(): GateState {
+        val p = getSharedPreferences("spike", MODE_PRIVATE)
+        return GateLogic.restore(
+            p.getBoolean("gateStarted", false), p.getBoolean("licenseAccepted", false),
+            p.getInt("gateStep", 0), p.getBoolean("awaitingToken", false),
+        )
+    }
+
+    private fun persistGateState() {
+        val p = getSharedPreferences("spike", MODE_PRIVATE)
+        check(p.edit().putBoolean("gateStarted", gateState.started)
+            .putBoolean("licenseAccepted", gateState.licenseAccepted).putInt("gateStep", GateLogic.stepCode(gateState))
+            .putBoolean("awaitingToken", gateState.awaitingToken).commit()) { "Could not persist gate state" }
+    }
+
+    private fun transition(event: GateEvent) {
+        gateState = GateLogic.transition(gateState, event)
+        lastClipboardFeedback = null
+        persistGateState()
+    }
+
+    private fun gateLocation(): String = when (gateState.step) {
+        GateStep.LICENSE, GateStep.NOT_STARTED -> "license acceptance"
+        GateStep.TOKEN -> "token creation"
+        GateStep.COMPLETE -> "test setup complete"
+    }
 
     private suspend fun downloadEarsSuspend(from: Int, to: Int) {
         if (Ears.installed(this)) { setProgress(to, "VoxNexus ears already on the phone"); return }
@@ -277,48 +339,137 @@ class MainActivity : ComponentActivity() {
             }
         }
         Ears.markInstalled(this)
+        transition(GateEvent.EarsInstalled)
         log("Ears installed: ${Ears.LABEL}")
     }
 
-    // ---- VoxNexus license gate: tap, accept, copy token, come back ----
-    private fun showGate(msg: String) {
-        awaitingToken = true; gateStep = 0
+    // ---- VoxNexus gate ----
+    private fun renderGate(msg: String) {
         runBtn.isEnabled = true
         gateBtn.visibility = android.view.View.VISIBLE
-        gateBtn.text = "Accept VoxNexus license"
+        licenseConfirmBtn.visibility = if (gateState.step == GateStep.LICENSE) android.view.View.VISIBLE else android.view.View.GONE
+        tokenInput.visibility = if (gateState.step == GateStep.TOKEN) android.view.View.VISIBLE else android.view.View.GONE
+        saveTokenBtn.visibility = if (gateState.step == GateStep.TOKEN) android.view.View.VISIBLE else android.view.View.GONE
+        reopenLicenseBtn.visibility = if (gateState.step == GateStep.TOKEN) android.view.View.VISIBLE else android.view.View.GONE
+        gateBtn.text = if (gateState.step == GateStep.LICENSE || gateState.step == GateStep.NOT_STARTED)
+            "▶ Accept VoxNexus license" else "▶ Create token — copy it, then return"
         bigStatus.text = msg
+        gateBtn.requestFocus()
+        gateScroll.post { gateBtn.requestRectangleOnScreen(Rect(0, 0, gateBtn.width, gateBtn.height), true) }
     }
 
     private fun gateTap() {
-        if (gateStep == 0) {
-            gateStep = 1
-            gateBtn.text = "Create token — tap Copy there, then come back"
-            bigStatus.text = "1) Accept the VoxNexus license on the page that opens (sign in if asked, pick Evaluation or Personal).\n" +
-                "2) Come back here and tap the button again to make a token."
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Ears.LICENSE_URL)))
-        } else {
-            bigStatus.text = "Tap Create token on the page that opens, tap Copy, then come back to this app. I grab it automatically — nothing to paste."
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Ears.TOKEN_URL)))
+        when (gateState.step) {
+            GateStep.LICENSE, GateStep.NOT_STARTED -> openLicensePage(reopen = false)
+            GateStep.TOKEN -> openTokenPage()
+            GateStep.COMPLETE -> runTest()
+        }
+    }
+
+    private fun openLicensePage(reopen: Boolean) {
+        transition(GateEvent.LicensePageOpened)
+        check(getSharedPreferences("spike", MODE_PRIVATE).edit().putBoolean("licensePageOpened", true).commit()) {
+            "Could not persist license page state"
+        }
+        log(if (reopen) "Re-opening VoxNexus license page (401/403 recovery)." else "License page opened.")
+        renderGate("Accept the VoxNexus license in the page that opens, then return here.\nIf automatic return detection misses it, tap ‘I accepted the license’.")
+        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Ears.LICENSE_URL)))
+    }
+
+    private fun openTokenPage() {
+        transition(GateEvent.TokenPageOpened)
+        log("Token page opened. Copy the hf_ token, then return; paste is available below.")
+        renderGate("Create a read token on the page that opens and tap Copy. Return here for automatic capture, or paste it below.")
+        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Ears.TOKEN_URL)))
+    }
+
+    private fun confirmLicense() {
+        getSharedPreferences("spike", MODE_PRIVATE).edit().remove("licensePageOpened").commit()
+        transition(GateEvent.LicenseConfirmedManually)
+        log("License step done — now create a token.")
+        renderGate("License accepted. Tap Create token, then copy the hf_ token and return, or paste it below.")
+    }
+
+    private fun clipboardCheck(source: String) {
+        if (!gateState.started || (gateState.step != GateStep.TOKEN && !gateState.awaitingToken)) return
+        val clip = try {
+            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                .primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        } catch (_: SecurityException) { null }
+        if (clip.isNullOrBlank()) {
+            if (source == "focus-retry") {
+                val msg = "No token found on clipboard yet. Tap Create token and Copy, or paste the hf_ token below."
+                showClipboardFeedback(msg)
+            }
+            return
+        }
+        when (val result = GateLogic.tokenFromText(clip)) {
+            is TokenResult.Valid -> captureToken(result.token, "clipboard")
+            is TokenResult.Invalid -> if (source == "focus-retry") {
+                showClipboardFeedback(result.reason)
+            }
+        }
+    }
+
+    private fun showClipboardFeedback(msg: String) {
+        bigStatus.text = msg
+        if (lastClipboardFeedback != msg) log(msg)
+        lastClipboardFeedback = msg
+    }
+
+    private fun captureToken(raw: String, source: String) {
+        when (val result = GateLogic.tokenFromText(raw)) {
+            is TokenResult.Invalid -> { bigStatus.text = result.reason; log(result.reason) }
+            is TokenResult.Valid -> {
+                val token = result.token
+                check(getSharedPreferences("spike", MODE_PRIVATE).edit().putString("hfToken", token).commit()) {
+                    "Could not save Hugging Face token"
+                }
+                lastClipboardFeedback = null
+                transition(GateEvent.TokenCaptured)
+                gateBtn.visibility = android.view.View.GONE
+                licenseConfirmBtn.visibility = android.view.View.GONE
+                tokenInput.visibility = android.view.View.GONE
+                saveTokenBtn.visibility = android.view.View.GONE
+                reopenLicenseBtn.visibility = android.view.View.GONE
+                log("Token captured from $source (length ${token.length}).")
+                bigStatus.text = "Token saved. Running the test…"
+                runTest()
+            }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        if (!awaitingToken) return
-        val clip = (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-            .primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: return
-        val tok = Regex("hf_[A-Za-z0-9]{20,}").find(clip)?.value ?: return
-        if (tok == savedToken()) return
-        saveToken(tok)
-        awaitingToken = false
-        gateBtn.visibility = android.view.View.GONE
-        log("Token grabbed from clipboard automatically.")
-        bigStatus.text = "Got it. Running the test…"
-        startTest()
+        val p = getSharedPreferences("spike", MODE_PRIVATE)
+        if (p.getBoolean("licensePageOpened", false)) {
+            p.edit().remove("licensePageOpened").commit()
+            transition(GateEvent.ReturnedFromLicense)
+            log("License step done — now create a token.")
+            renderGate("License accepted. Tap Create token, then copy the hf_ token and return, or paste it below.")
+        }
+        clipboardCheck("resume")
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::gateScroll.isInitialized && ::bigStatus.isInitialized) {
+            clipboardCheck("focus")
+            gateScroll.postDelayed({ if (!isFinishing) clipboardCheck("focus-retry") }, 600)
+        }
     }
 
     private fun runTest() {
-        if (testRunning) return
+        if (testRunning) { bigStatus.text = "Test already running…"; log("Run test tapped: test already running."); return }
+        if (!Ears.installed(this) && savedToken() == null) {
+            transition(GateEvent.RunTestPressed)
+            val msg = if (gateState.step == GateStep.LICENSE || gateState.step == GateStep.NOT_STARTED)
+                "Missing VoxNexus license acceptance. Tap Accept VoxNexus license to continue."
+            else "Missing VoxNexus token. Tap Create token or paste the hf_ token below."
+            log("Run test blocked: $msg")
+            renderGate(msg)
+            return
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingTestAfterPerm = true
             bigStatus.text = "Allow the microphone — the test asks you to read one sentence near the end."
@@ -338,7 +489,11 @@ class MainActivity : ComponentActivity() {
                 if (!Ears.installed(this@MainActivity) && savedToken() == null) {
                     testRunning = false
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    showGate("One-time step: VoxNexus ears need their free license accepted.\nTap the button, accept, come back. Then the test runs itself.")
+                    transition(GateEvent.RunTestPressed)
+                    val msg = if (gateState.step == GateStep.LICENSE) "Missing VoxNexus license acceptance. Tap Accept VoxNexus license to continue."
+                        else "Missing VoxNexus token. Tap Create token or paste the hf_ token below."
+                    log("Test prerequisites missing: $msg")
+                    renderGate(msg)
                     return@launch
                 }
                 ensureModel(Models.QWEN, 0, 55, "the brain")
@@ -363,8 +518,11 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 log("Test stopped: ${e.javaClass.simpleName}: ${e.message}")
                 if ((e.message ?: "").contains("401") || (e.message ?: "").contains("403")) {
-                    getSharedPreferences("spike", MODE_PRIVATE).edit().remove("hfToken").apply()
-                    showGate("Hugging Face refused that token — license may not be accepted yet.\nTap the button and run through it once more.")
+                    getSharedPreferences("spike", MODE_PRIVATE).edit().remove("hfToken").commit()
+                    transition(GateEvent.TokenRefused)
+                    val msg = "Hugging Face refused that token (401/403). Create another token or re-open the license page."
+                    log("Token refused (401/403); license acceptance retained. Returning to token step.")
+                    renderGate(msg)
                     return@launch
                 }
                 bigStatus.text = "Stopped: ${e.message}\nTap Run test again — downloads pick up where they left off."
@@ -392,7 +550,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildExport(): JSONObject {
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v2 one-button")
+        root.put("spike", "llama-bro-spike v3 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))

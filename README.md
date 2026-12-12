@@ -1,12 +1,15 @@
-# Llama Bro Spike v2 (standalone, not Faraday) — one button
+# Llama Bro Spike v3 (standalone, not Faraday) — one button
 
-Install, open, tap **Run test**. First run only: it walks you through the free
-VoxNexus license (tap, accept in browser, tap again to create a token, tap Copy,
-come back — the app grabs the token from the clipboard itself, nothing to paste).
-Then it downloads everything itself (Qwen3.5-4B brain, bge-small embedder,
-VoxNexus-ASR-en-24M ears), runs backend/decode/TTFT/tool diagnostics, asks you
-to read one sentence aloud, shows the verdict, then **Send result**.
-Downloads resume if interrupted. No settings in the path.
+Install, open, and tap **Run test**. The app guides you through the VoxNexus
+license once and remembers that step. Tap **Create token**, create a Hugging Face
+read token, and tap Copy. On return, the app captures it from the clipboard; if
+clipboard capture does not work, paste the `hf_` token in the main gate area and
+tap **Save token**. Gate progress survives leaving the app or activity recreation.
+
+The app then downloads what it needs (Qwen3.5-4B brain, bge-small embedder, and
+VoxNexus-ASR-en-24M ears), runs backend/decode/TTFT/tool diagnostics, asks you to
+read one sentence aloud, shows the verdict, then **Send result**. Downloads
+resume if interrupted. No settings in the path.
 
 Parakeet check (2026-12-11): no 27 MB equivalent exists. Smallest Parakeet is
 110M (~91 MB q4 GGUF / sherpa-onnx int8, offline, not streaming); TDT 0.6B is

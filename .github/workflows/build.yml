@@ -15,15 +15,17 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "9.6.0" }
+      - name: Run unit tests
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Rename unique
-        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v2-debug.apk && ls -lh llamabro-spike-v2-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v3-debug.apk && ls -lh llamabro-spike-v3-debug.apk
       - uses: actions/upload-artifact@v4
-        with: { name: llamabro-spike-v2, path: llamabro-spike-v2-debug.apk }
+        with: { name: llamabro-spike-v3, path: llamabro-spike-v3-debug.apk }
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release delete spike-v2 --yes --cleanup-tag || true
-          gh release create spike-v2 llamabro-spike-v2-debug.apk --title "Llama Bro Spike v2" --notes "One-button spike. Install, open, tap Run test, read the sentence when asked, tap Send result."
+          gh release delete spike-v3 --yes --cleanup-tag || true
+          gh release create spike-v3 llamabro-spike-v3-debug.apk --title "Llama Bro Spike v3" --notes "One-button flow: accept the VoxNexus license once, create and copy a Hugging Face token for automatic capture, or paste it in the main screen. Gate progress survives leaving the app. Then the test downloads what it needs, runs, and asks you to read the sentence."

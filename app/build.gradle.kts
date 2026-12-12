@@ -10,8 +10,8 @@ android {
         applicationId = "com.battlesbudz.llamabrospike"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0-spike2"
+        versionCode = 3
+        versionName = "0.3.0-spike3"
         ndk { abiFilters += "arm64-v8a" }
     }
     buildTypes {
@@ -31,4 +31,5 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.12.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.10.0")
+    testImplementation("junit:junit:4.13.2")
 }
