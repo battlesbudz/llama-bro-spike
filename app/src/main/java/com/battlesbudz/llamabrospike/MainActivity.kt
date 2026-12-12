@@ -113,7 +113,7 @@ class MainActivity : ComponentActivity() {
         gateArea.addView(licenseConfirmBtn)
         tokenInput = EditText(this).apply {
             hint = "Paste Hugging Face hf_ token"; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
-            singleLine = true
+            setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             visibility = android.view.View.GONE
         }
