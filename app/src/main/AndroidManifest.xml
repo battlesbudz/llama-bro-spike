@@ -13,5 +13,6 @@
             </intent-filter>
         </activity>
         <service android:name=".AmbientService" android:exported="false" android:foregroundServiceType="microphone" />
+        <service android:name=".ProbeService" android:exported="false" android:process=":probe" />
     </application>
 </manifest>

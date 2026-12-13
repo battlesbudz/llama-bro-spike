@@ -79,9 +79,9 @@ class MainActivity : ComponentActivity() {
             views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
 
-        root.addView(TextView(this).apply { text = "Llama Bro Spike v3"; textSize = 26f; setTextColor(Color.WHITE) })
+        root.addView(TextView(this).apply { text = "Llama Bro Spike v4"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v3 · Tap Run test. First run downloads about 2.8 GB on Wi-Fi; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v4 · Tap Run test. First run downloads about 2.8 GB; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -138,7 +138,7 @@ class MainActivity : ComponentActivity() {
         root.addView(secondary)
 
         // ---- Models (secondary) ----
-        secondary.addView(title("1. Models (download once, Wi-Fi)"))
+        secondary.addView(title("1. Models (download once)"))
         for (spec in Models.ALL) {
             secondary.addView(btn("Download ${spec.label} (${spec.approxGb})") { downloadModel(spec) })
         }
@@ -227,6 +227,22 @@ class MainActivity : ComponentActivity() {
         logView = TextView(this).apply { textSize = 13f; setTextColor(Color.rgb(200, 230, 200)); setTextIsSelectable(true) }
         root.addView(logView)
         refreshStatus()
+        val previousState = Breadcrumbs.readState(this)
+        val previousRunCrashed = BreadcrumbLogic.previousRunDied(previousState?.first)
+        if (previousRunCrashed) {
+            val stage = previousState!!.second
+            log(BreadcrumbLogic.formatDiedMessage(stage))
+            val tail = Breadcrumbs.tail(this).joinToString("\n")
+            log("Breadcrumbs:\n$tail")
+            bigStatus.text = "Last run died at: $stage. Tap Run test — v4 contains backend crashes and continues automatically."
+            getSharedPreferences("spike", MODE_PRIVATE).edit().putString("lastCrashStage", stage)
+                .putString("lastCrashBreadcrumbs", tail).commit()
+            Breadcrumbs.setState(this, "crashed-reported", stage)
+        } else {
+            getSharedPreferences("spike", MODE_PRIVATE).getString("lastCrashStage", null)?.let {
+                log("Previous crash on record at stage: $it (included in Send result).")
+            }
+        }
         val restoringGate = gateState.started && !Ears.installed(this) && savedToken() == null
         if (restoringGate) {
             renderGate("Resuming where you left off: ${gateLocation()}.")
@@ -235,7 +251,7 @@ class MainActivity : ComponentActivity() {
         val saved = getSharedPreferences("spike", MODE_PRIVATE).getString("lastResultJson", null)
         if (saved != null) {
             sendBtn.isEnabled = true
-            if (!restoringGate) bigStatus.text = "Last test result is saved. Tap Send result, or Run test to redo it."
+            if (!restoringGate && !previousRunCrashed) bigStatus.text = "Last test result is saved. Tap Send result, or Run test to redo it."
         }
         log("Ready. Tap Run test.")
     }
@@ -285,7 +301,7 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun ensureModel(spec: Models.Spec, from: Int, to: Int, plain: String) {
         if (Models.installed(this, spec)) { setProgress(to, "$plain already on the phone"); return }
-        setProgress(from, "Downloading $plain (${spec.approxGb})… keep Wi-Fi on")
+        setProgress(from, "Downloading $plain (${spec.approxGb})…")
         Downloader.download(spec.url, Models.file(this, spec)) { done, total ->
             if (total > 0) setProgress(from + ((to - from) * done / total).toInt(),
                 "Downloading $plain… ${done / 1_000_000} of ${total / 1_000_000} MB")
@@ -486,7 +502,9 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         scope.launch {
             try {
+                Breadcrumbs.setState(this@MainActivity, "running", "test:start")
                 if (!Ears.installed(this@MainActivity) && savedToken() == null) {
+                    Breadcrumbs.setState(this@MainActivity, "done", "test:prerequisites-missing")
                     testRunning = false
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     transition(GateEvent.RunTestPressed)
@@ -496,26 +514,33 @@ class MainActivity : ComponentActivity() {
                     renderGate(msg)
                     return@launch
                 }
+                Breadcrumbs.mark(this@MainActivity, "download:qwen")
                 ensureModel(Models.QWEN, 0, 55, "the brain")
+                Breadcrumbs.mark(this@MainActivity, "download:embedder")
                 ensureModel(Models.EMBED, 55, 58, "the memory helper")
+                Breadcrumbs.mark(this@MainActivity, "download:ears")
                 downloadEarsSuspend(58, 63)
                 setProgress(63, "Testing the brain on this phone's chips… a few minutes, just leave it")
+                Breadcrumbs.mark(this@MainActivity, "brain-diagnostics")
                 lastDiag = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN) { line ->
                     log(line); setProgress(63 + 27 * diagStep(line) / 10, "Testing the brain… $line")
                 }
                 setProgress(90, "Ears next — get ready to read one sentence aloud")
+                Breadcrumbs.mark(this@MainActivity, "ears-asr")
                 asrResult = runCatching { doAsrCheck() }.getOrElse {
                     log("ASR check skipped/failed: ${it.message}")
                     JSONObject().put("status", "failed").put("error", it.message)
                         .put("earsModel", Ears.LABEL).put("voxnexusTested", true)
                 }
                 setProgress(100, "Done. Tap Send result.")
+                Breadcrumbs.setState(this@MainActivity, "done", "test:done")
                 val verdict = lastDiag?.optString("verdict") ?: ""
                 bigStatus.text = "Done. $verdict\nTap Send result."
                 getSharedPreferences("spike", MODE_PRIVATE).edit()
                     .putString("lastResultJson", buildExport().toString()).apply()
                 sendBtn.isEnabled = true
             } catch (e: Exception) {
+                Breadcrumbs.setState(this@MainActivity, "done", "test:stopped")
                 log("Test stopped: ${e.javaClass.simpleName}: ${e.message}")
                 if ((e.message ?: "").contains("401") || (e.message ?: "").contains("403")) {
                     getSharedPreferences("spike", MODE_PRIVATE).edit().remove("hfToken").commit()
@@ -540,17 +565,18 @@ class MainActivity : ComponentActivity() {
     private fun runDiag() {
         if (!Models.installed(this, selectedBrain)) { log("Download ${selectedBrain.label} first."); return }
         scope.launch {
-            log("Running diagnostics on ${selectedBrain.label}. This loads the brain 4 times; a few minutes is normal.")
+            Breadcrumbs.setState(this@MainActivity, "running", "diagnostics:start")
+            log("Running diagnostics on ${selectedBrain.label} in probe processes (a backend crash is contained and recorded). A few minutes is normal.")
             runCatching { Diagnostics.runBrainChecks(this@MainActivity, selectedBrain) { log(it) } }
-                .onSuccess { lastDiag = it; log("Diagnostics done. Export the JSON and send it back.") }
-                .onFailure { log("Diagnostics FAILED: ${it.javaClass.simpleName}: ${it.message}") }
+                .onSuccess { lastDiag = it; Breadcrumbs.setState(this@MainActivity, "done", "diagnostics:done"); log("Diagnostics done. Export the JSON and send it back.") }
+                .onFailure { Breadcrumbs.setState(this@MainActivity, "done", "diagnostics:failed"); log("Diagnostics FAILED: ${it.javaClass.simpleName}: ${it.message}") }
             refreshStatus()
         }
     }
 
     private fun buildExport(): JSONObject {
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v3 one-button")
+        root.put("spike", "llama-bro-spike v4 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))
@@ -559,6 +585,10 @@ class MainActivity : ComponentActivity() {
         root.put("voxnexusTested", asrResult != null)
         root.put("battery", Diagnostics.batteryReport(this))
         root.put("transcriptCount", Store.all(this).size)
+        root.put("breadcrumbs", org.json.JSONArray(Breadcrumbs.tail(this)))
+        val prefs = getSharedPreferences("spike", MODE_PRIVATE)
+        prefs.getString("lastCrashStage", null)?.let { root.put("lastCrashStage", it) }
+        prefs.getString("lastCrashBreadcrumbs", null)?.let { root.put("lastCrashBreadcrumbs", it) }
         return root
     }
 
@@ -577,6 +607,7 @@ class MainActivity : ComponentActivity() {
         if (!Models.installed(this, selectedBrain)) { log("Download ${selectedBrain.label} first."); return }
         scope.launch {
             runCatching {
+                Breadcrumbs.mark(this@MainActivity, "chat:load:$selectedBackend")
                 val m = Engine.loadBrain(this@MainActivity, selectedBrain, selectedBackend)
                 chat = Engine.conversation(this@MainActivity, m) { log("tool ran: $it") }
                 log("Chat brain loaded: ${Engine.modelLabel} on ${Engine.backendLabel} (pinned $selectedBackend, no fallback)")

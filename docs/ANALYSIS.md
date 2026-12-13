@@ -53,6 +53,43 @@ license acceptance, and returns the user to token creation with a license
 re-open button.
 
 
+# Spike v4 NPU crash containment
+
+## Symptom and diagnosis
+
+On Fold 6, v3 completed license/token setup and installed Qwen, Embedder, and
+Ears. The test reached 65%, printed `== Backend Npu (pinned, no fallback) ==`,
+and force-closed before any sanity line. Reopening and running again died at
+the same stage.
+
+The death occurs inside the first `Engine.loadBrain(ctx, QWEN, DeviceKind.Npu)`
+call, using `DevicePolicy.Only(Npu)`, context size 8192, and the Qwen3.5-4B
+Q4_K_M GGUF on Fold 6 / Snapdragon 8 Gen 3. The likely cause is a native
+Hexagon/HTP delegate crash while loading this quantization or architecture
+path, or a delegate bug. `catch(Exception)` cannot catch a native crash. This
+is not proven to be our configuration, so the model, context size, and backend
+pinning remain unchanged to keep the measurement honest.
+
+## Containment and reporting
+
+Each NPU, GPU, CPU, and chosen-backend deep-check arm now runs in its own
+throwaway `:probe` process. The main process detects binder death, records the
+backend and last breadcrumb stage as a crash, then continues to the next
+backend. Probe results and log lines use files in app storage; per-arm
+watchdogs stop stuck probes, and each probe kills itself after its arm to free
+native memory. There is no silent fallback.
+
+Breadcrumbs are fsynced before test stages, backend arms, and deep sub-stages.
+If the app is reopened after a run dies, the status and log show the last
+recorded stage, and the breadcrumb tail plus last-crash record are included in
+Send result JSON. A contained backend crash is stated plainly in the log,
+result JSON, and verdict. The test continues through GPU, CPU, ears, and Send
+result when an earlier backend crashes.
+
+Battles installed v3 after uninstalling its predecessor. The v4 pinned signing
+key still requires one uninstall from v3; installs after that update in place.
+
+
 # Spike v4 install-over failure
 
 ## Symptom and root cause
