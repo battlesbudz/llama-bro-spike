@@ -4,6 +4,7 @@ import org.junit.Test
 class StageLimitsTest {
     @Test fun decodeStageTimesOut() {
         assertTrue(StageLimits.timedOut("backend:Cpu:cpu-decode", 0, 180_001))
+        assertEquals(90_000L, StageLimits.limitMs("backend:Gpu:sanity:0"))
         assertFalse(StageLimits.timedOut("backend:Cpu:cpu-decode", 0, 60_000))
     }
     @Test fun downloadsNeverTimeOut() {

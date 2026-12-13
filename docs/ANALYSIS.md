@@ -305,3 +305,35 @@ ModelConfig (no threads field used anywhere in the spike); batch/microBatch
 - Foreground-service probe, largeHeap, 4B-first ladder with 2B fallback,
   kill criteria, and pinned signing unchanged. versionCode 7; installs
   over v6, models/token preserved.
+
+# Spike v8: GPU/NPU first, CPU last, no wasteful retry
+
+## v7 device evidence (2026-12-12 23:38 EST, Battles partial export)
+
+Partial export worked mid-run. CPU 4B: sanity all PASS correct (BANANA/42/
+Green), TTFT ~22 s per sanity, decode glacial (35 chars in 164 s),
+cpu-decode stage-timeout fired correctly at 180 s — then the context-2048
+memory-ladder retry re-ran the whole CPU sanity suite, wasting ~5 min
+re-proving a settled verdict. CPU: correct but ~100x too slow; kill
+criteria (decode >=15 tok/s, TTFT <=2 s) fail. MemAvailable at start
+4.12 GB, availMem 4.22 GB of 11.65 GB total, lowMemory=false.
+
+## v8 changes
+
+- Ladder reordered GPU -> NPU -> CPU-last (LadderLogic.ORDER). CPU is
+  probed only if GPU and NPU both fail sanity; if either passes, CPU is
+  skipped and the skip is recorded (`cpuSkipped`). Goal: GPU/NPU verdict
+  fast, without ~8 min of CPU glacial decode in front of it.
+- Single attempt once sanity has run: no context-2048 retry and no sanity
+  re-run when sanityChecks exist or sanityPassed (pass or wrong-output
+  fail). Context retry remains only for crash/load failure before sanity.
+- Sanity evidence survives a later stage timeout: probe-partial-<kind>.json
+  (sanityChecks, sanityPassed, cpuDecodeTokPerSec) is merged into both the
+  probe watchdog timeout result and the main-process crash entry, so a
+  cpu-decode timeout after PASS no longer looks like a pre-sanity crash.
+  Stale partials are deleted before each probe launch.
+- Sanity stage limit 180 s -> 90 s each (v7 CPU sanity ran 42-65 s each;
+  a backend needing >90 s for a 32-token answer fails TTFT regardless).
+- Watchdogs, always-sendable partial export, foreground probe, largeHeap,
+  4B-first with automatic 2B fallback, kill criteria, and pinned signing
+  unchanged. versionCode 8; installs over v7, models/token preserved.

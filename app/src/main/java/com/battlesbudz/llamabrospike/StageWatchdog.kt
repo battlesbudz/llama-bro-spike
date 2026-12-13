@@ -13,7 +13,7 @@ object StageLimits {
         stage.startsWith("download:") -> Long.MAX_VALUE // network-bound, progress-logged
         stage.contains(":estimate") -> 90_000
         stage.contains("embedder") -> 180_000
-        stage.contains(":sanity:") -> 180_000
+        stage.contains(":sanity:") -> 90_000
         stage.contains(":cpu-decode") -> 180_000
         stage.contains(":sustained") -> 300_000
         stage.contains(":ttft") -> 240_000

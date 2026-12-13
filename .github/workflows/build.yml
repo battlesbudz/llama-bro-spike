@@ -20,17 +20,17 @@ jobs:
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Rename unique
-        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v7-debug.apk && ls -lh llamabro-spike-v7-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v8-debug.apk && ls -lh llamabro-spike-v8-debug.apk
       - name: Verify APK signing certificate
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           test -x "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs llamabro-spike-v7-debug.apk
+          "$APKSIGNER" verify --print-certs llamabro-spike-v8-debug.apk
       - uses: actions/upload-artifact@v4
-        with: { name: llamabro-spike-v7, path: llamabro-spike-v7-debug.apk }
+        with: { name: llamabro-spike-v8, path: llamabro-spike-v8-debug.apk }
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release delete spike-v7 --yes --cleanup-tag || true
-          gh release create spike-v7 llamabro-spike-v7-debug.apk --title "Llama Bro Spike v7" --notes "v7: per-stage watchdogs (load/sanity/decode/ttft/tool/ears hard limits; timeout records stage+elapsed, kills probe, ladder continues), Send result always enabled with partial autosave after every stage, CPU decode capped 64 tokens with progress logging (v6 froze at cpu-decode: ~60s per 32-token sanity on CPU, 400-token decode could not finish), sustained 256, tool 128, finish reasons recorded. Foreground probe + 4B-first ladder kept. Pinned signing; installs over v6."
+          gh release delete spike-v8 --yes --cleanup-tag || true
+          gh release create spike-v8 llamabro-spike-v8-debug.apk --title "Llama Bro Spike v8" --notes "v8: ladder reordered GPU -> NPU -> CPU-last (CPU only if both fail; v7 CPU sanity PASS but TTFT ~22s, decode glacial, kill criteria fail). No context retry or sanity re-run once sanity has run; sanity evidence survives later stage timeouts via probe partial. Sanity stage limit 180s -> 90s. Watchdogs, partial export, foreground probe, 4B-first with 2B fallback kept. Pinned signing; installs over v7."

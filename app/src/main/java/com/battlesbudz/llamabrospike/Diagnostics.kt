@@ -74,7 +74,17 @@ object Diagnostics {
         out.put("embedderControl", control); onPartial(out)
         if (control.optBoolean("crashed")) log("Embedder CPU control crashed; results indicate an engine/file-system level possibility, not a Qwen-only architecture conclusion.")
 
-        for (kind in listOf(DeviceKind.Cpu, DeviceKind.Gpu, DeviceKind.Npu)) {
+        // v8 ladder: GPU -> NPU -> CPU-last. CPU verdict settled in v7
+        // (correct but ~100x too slow); it is probed only if GPU and NPU
+        // both fail, so the GPU/NPU verdict arrives fast.
+        for (kindName in LadderLogic.ORDER) {
+            val kind = DeviceKind.valueOf(kindName)
+            if (kind == DeviceKind.Cpu && !LadderLogic.cpuNeeded(passingKinds.map { it.name }.toSet())) {
+                out.put("cpuSkipped", "GPU/NPU sanity passed; CPU not probed (v7 CPU verdict: correct but ~100x too slow)")
+                log("CPU skipped: a GPU/NPU backend passed sanity.")
+                onPartial(out)
+                continue
+            }
             Breadcrumbs.mark(ctx, "backend:$kind:launch-probe")
             log("== Backend $kind (pinned, no fallback, probe process) ==")
             val (entry, contextTokens) = runBackendWithLadder(ctx, spec, kind, log)
@@ -89,11 +99,14 @@ object Diagnostics {
         out.put("backends", backends)
         val bestKind = listOf(DeviceKind.Npu, DeviceKind.Gpu, DeviceKind.Cpu).firstOrNull { it in passingKinds }
         if (bestKind == null) {
-            val allCrashed = backends.length() == 3 && crashedBackends.size == 3
+            val allCrashed = backends.length() > 0 && crashedBackends.size == backends.length()
             val crashed = if (crashedBackends.isEmpty()) "" else " Crashed: ${crashedBackends.joinToString(", ")}."
             val controlText = if (control.optBoolean("crashed")) " Embedder control also crashed, pointing to an engine/file-system-level issue rather than Qwen architecture alone." else ""
-            out.put("verdict", if (allCrashed) "FAIL: CPU, GPU, and NPU probes all crashed.$crashed Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText"
-                else "FAIL: no backend produced correct output.$crashed Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText")
+            val cpuSanityOnly = (0 until backends.length()).map { backends.optJSONObject(it) }
+                .any { it?.optString("requestedBackend") == "Cpu" && it.optBoolean("sanityPassed") }
+            val cpuNote = if (cpuSanityOnly) " CPU sanity passed but decode timed out/too slow (kill criteria fail; phase-0 kill territory)." else ""
+            out.put("verdict", if (allCrashed) "FAIL: GPU, NPU, and CPU probes all crashed or timed out.$crashed$cpuNote Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText"
+                else "FAIL: no backend produced correct output at usable speed.$crashed$cpuNote Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText")
             log(out.getString("verdict"))
             if (spec == Models.QWEN) out.put("comparisonArm", runGemmaComparison(ctx, log))
             out.put("nativeLogTail", JSONArray(NativeLog.tail(ctx)))
@@ -136,9 +149,12 @@ object Diagnostics {
 
     private suspend fun runBackendWithLadder(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit): Pair<JSONObject, Int> {
         val first = runProbe(ctx, "backend", kind, spec, log, 4096)
-        val loadFailure = first.optString("sanity").startsWith("FAIL:") && !first.has("sanityChecks")
-        if (!first.optBoolean("crashed") && !loadFailure) return first to 4096
-        log("retrying $kind at context 2048 (memory ladder)")
+        val sanityDone = first.has("sanityChecks") || first.optBoolean("sanityPassed") || first.optString("sanity") == "PASS"
+        val loadFailure = first.optString("sanity").startsWith("FAIL:") && !sanityDone
+        // v8: single attempt once sanity has run — no context retry and no
+        // sanity re-run (v7 CPU decode timeout after PASS wasted ~5 min).
+        if (!LadderLogic.shouldRetry(first.optBoolean("crashed"), loadFailure, sanityDone)) return first to 4096
+        log("retrying $kind at context 2048 (memory ladder; sanity had not run)")
         val second = runProbe(ctx, "backend", kind, spec, log, 2048)
         second.put("attempt4096", first)
         return second to 2048
@@ -161,9 +177,9 @@ object Diagnostics {
             }
             Models.rememberVerified(ctx, Models.GEMMA, gemmaFile)
         }
-        log("Gemma comparison arm is already installed and verified; running CPU, GPU, NPU ladder.")
+        log("Gemma comparison arm is already installed and verified; running GPU, NPU, CPU ladder.")
         val entries = JSONArray()
-        for (kind in listOf(DeviceKind.Cpu, DeviceKind.Gpu, DeviceKind.Npu)) {
+        for (kind in LadderLogic.ORDER.map { DeviceKind.valueOf(it) }) {
             Breadcrumbs.mark(ctx, "comparison:gemma:backend:$kind:launch-probe")
             entries.put(runBackendWithLadder(ctx, Models.GEMMA, kind, log).first)
         }
@@ -218,7 +234,7 @@ object Diagnostics {
                     .put("finishReason", r.finishReason).put("wallMs", r.totalMs).put("ttftMs", r.ttftMs))
                 log("  sanity [$expect] ${if (ok) "PASS" else "FAIL"}: ${r.text.trim().take(80)}")
             }
-            entry.put("sanityChecks", checks).put("sanity", if (passed == SANITY.size) "PASS" else "FAIL ($passed/${SANITY.size}) — wrong output on this backend")
+            entry.put("sanityChecks", checks).put("sanityPassed", passed == SANITY.size).put("sanity", if (passed == SANITY.size) "PASS" else "FAIL ($passed/${SANITY.size}) — wrong output on this backend")
             savePartial(ctx, kind, entry)
             if (kind == DeviceKind.Cpu) {
                 Breadcrumbs.mark(ctx, "backend:$kind:cpu-decode")
@@ -403,6 +419,7 @@ object Diagnostics {
         val resultFile = File(ctx.filesDir, resultName); val logFile = File(ctx.filesDir, logName)
         resultFile.delete(); logFile.delete()
         File(ctx.filesDir, "probe-evidence-${kind.name}-${spec.id}.json").delete()
+        File(ctx.filesDir, "probe-partial-${kind.name}.json").delete()
         val appCtx = ctx.applicationContext
         val died = AtomicBoolean(false)
         val conn = object : ServiceConnection {
@@ -429,10 +446,19 @@ object Diagnostics {
                 "FAIL: embedder CPU control crashed at stage $stage (contained in probe process)"
             else BreadcrumbLogic.crashSanityText(kind.name, stage)
             log(sanity)
-            return JSONObject().put("requestedBackend", kind.name).put("requestedContextTokens", contextTokens).put("control", if (phase == "control-embedder") "embedder-cpu" else JSONObject.NULL).put("crashed", true)
+            val partial = runCatching { JSONObject(File(ctx.filesDir, "probe-partial-${kind.name}.json").readText()) }.getOrNull()
+            val entry = JSONObject().put("requestedBackend", kind.name).put("requestedContextTokens", contextTokens).put("control", if (phase == "control-embedder") "embedder-cpu" else JSONObject.NULL).put("crashed", true)
                 .put("crashStage", stage).put("sanity", sanity).put("breadcrumbs", JSONArray(tail))
                 .put("preLoadEvidence", runCatching { JSONObject(File(ctx.filesDir, "probe-evidence-${kind.name}-${spec.id}.json").readText()) }.getOrNull() ?: JSONObject())
                 .put("nativeLogTail", JSONArray(NativeLog.tail(ctx)))
+            // v8: sanity evidence from the probe partial survives a later
+            // stage timeout (e.g. cpu-decode), so no retry/re-run follows.
+            if (partial != null) {
+                if (partial.has("sanityChecks")) entry.put("sanityChecks", partial.get("sanityChecks"))
+                entry.put("sanityPassed", partial.optBoolean("sanityPassed") || partial.optString("sanity") == "PASS")
+                if (partial.has("cpuDecodeTokPerSec")) entry.put("cpuDecodeTokPerSec", partial.get("cpuDecodeTokPerSec"))
+            }
+            return entry
         }
         fun cleanup() { runCatching { appCtx.unbindService(conn) } }
         if (!bound) return crash("probe-bind-failed")

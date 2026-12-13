@@ -77,14 +77,21 @@ class ProbeService : Service() {
                         if (StageLimits.timedOut(stage, stageStart, now) || now > overallDeadline) {
                             val elapsed = now - stageStart
                             Breadcrumbs.mark(this, "probe:$phase:$backendName:stage-timeout:$stage")
-                            writeResult(resultFile, JSONObject()
+                            val partial = runCatching { JSONObject(File(filesDir, "probe-partial-$backendName.json").readText()) }.getOrNull()
+                            val timeoutEntry = JSONObject()
                                 .put("requestedBackend", backendName).put("phase", phase)
                                 .put("crashed", true).put("timedOut", true)
                                 .put("crashStage", stage).put("stageElapsedMs", elapsed)
                                 .put("stageLimitMs", StageLimits.limitMs(stage))
                                 .put("sanity", "FAIL: $backendName stage $stage timed out after ${elapsed} ms (limit ${StageLimits.limitMs(stage)} ms); probe killed by watchdog, ladder continues, no fallback used for $backendName")
                                 .put("breadcrumbs", org.json.JSONArray(Breadcrumbs.tail(this)))
-                                .put("nativeLogTail", org.json.JSONArray(NativeLog.tail(this))))
+                                .put("nativeLogTail", org.json.JSONArray(NativeLog.tail(this)))
+                            if (partial != null) {
+                                if (partial.has("sanityChecks")) timeoutEntry.put("sanityChecks", partial.get("sanityChecks"))
+                                timeoutEntry.put("sanityPassed", partial.optBoolean("sanityPassed") || partial.optString("sanity") == "PASS")
+                                if (partial.has("cpuDecodeTokPerSec")) timeoutEntry.put("cpuDecodeTokPerSec", partial.get("cpuDecodeTokPerSec"))
+                            }
+                            writeResult(resultFile, timeoutEntry)
                             Process.killProcess(Process.myPid())
                         }
                     }
