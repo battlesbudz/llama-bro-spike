@@ -32,7 +32,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var logView: TextView
     private lateinit var statusView: TextView
     private var chat: Conversation? = null
-    private var selectedBrain = Models.QWEN2B
+    private var selectedBrain = Models.QWEN
     private var selectedBackend = DeviceKind.Npu
     private var lastDiag: JSONObject? = null
     private var asrResult: JSONObject? = null
@@ -81,7 +81,7 @@ class MainActivity : ComponentActivity() {
 
         root.addView(TextView(this).apply { text = "Llama Bro Spike v6"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v6 · Qwen 2B primary. Tap Run test. First run downloads about 1.4 GB; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v6 · Qwen 4B retry with foreground probe + fixed memory budget. Tap Run test; leave the app open on screen."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -143,7 +143,8 @@ class MainActivity : ComponentActivity() {
             secondary.addView(btn("Download ${spec.label} (${spec.approxGb})") { downloadModel(spec) })
         }
         secondary.addView(row(
-            btn("Qwen 2B primary") { selectedBrain = Models.QWEN2B; log("Brain = Qwen3.5-2B primary") },
+            btn("Qwen 4B primary") { selectedBrain = Models.QWEN; log("Brain = Qwen3.5-4B primary") },
+            btn("Qwen 2B fallback") { selectedBrain = Models.QWEN2B; log("Brain = Qwen3.5-2B fallback") },
             btn("Qwen 4B") { selectedBrain = Models.QWEN; log("Brain = Qwen3.5-4B secondary arm") },
             btn("Gemma E2B") { selectedBrain = Models.GEMMA; log("Brain = Gemma 3n E2B") },
         ))
@@ -549,16 +550,24 @@ class MainActivity : ComponentActivity() {
                     renderGate(msg)
                     return@launch
                 }
-                Breadcrumbs.mark(this@MainActivity, "download:qwen2b")
-                ensureModel(Models.QWEN2B, 0, 55, "the Qwen 2B brain")
+                Breadcrumbs.mark(this@MainActivity, "download:qwen")
+                ensureModel(Models.QWEN, 0, 55, "the Qwen 4B brain")
                 Breadcrumbs.mark(this@MainActivity, "download:embedder")
                 ensureModel(Models.EMBED, 55, 58, "the memory helper")
                 Breadcrumbs.mark(this@MainActivity, "download:ears")
                 downloadEarsSuspend(58, 63)
                 setProgress(63, "Testing the brain on this phone's chips… a few minutes, just leave it")
                 Breadcrumbs.mark(this@MainActivity, "brain-diagnostics")
-                lastDiag = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN2B) { line ->
-                    log(line); setProgress(63 + 27 * diagStep(line) / 10, "Testing the brain… $line")
+                val diag4b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN) { line ->
+                    log(line); setProgress(63 + 27 * diagStep(line) / 10, "Testing the 4B brain… $line")
+                }
+                lastDiag = if (diag4b.has("chosenBackend")) diag4b else {
+                    log("4B still could not load/pass with foreground probe and fixed budget; downsizing to 2B fallback with evidence recorded.")
+                    Breadcrumbs.mark(this@MainActivity, "download:qwen2b-fallback")
+                    ensureModel(Models.QWEN2B, 85, 88, "the Qwen 2B fallback brain")
+                    val diag2b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN2B) { line -> log(line) }
+                    JSONObject().put("primary4B", diag4b).put("fallback2B", diag2b)
+                        .put("verdict", "4B: " + diag4b.optString("verdict") + " | 2B fallback: " + diag2b.optString("verdict"))
                 }
                 setProgress(90, "Ears next — get ready to read one sentence aloud")
                 Breadcrumbs.mark(this@MainActivity, "ears-asr")

@@ -74,10 +74,10 @@ object Store {
 object Models {
     data class Spec(val id: String, val label: String, val fileName: String, val url: String, val approxGb: String,
                     val expectedBytes: Long, val sha256: String)
-    val QWEN2B = Spec("qwen2b", "Qwen3.5-2B Q4_K_M (primary brain)", "Qwen3.5-2B-Q4_K_M.gguf",
+    val QWEN2B = Spec("qwen2b", "Qwen3.5-2B Q4_K_M (fallback brain)", "Qwen3.5-2B-Q4_K_M.gguf",
         "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf", "1.28 GB",
         1280835840L, "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223")
-    val QWEN = Spec("qwen", "Qwen3.5-4B Q4_K_M (secondary / 4B arm)", "Qwen3.5-4B-Q4_K_M.gguf",
+    val QWEN = Spec("qwen", "Qwen3.5-4B Q4_K_M (primary brain)", "Qwen3.5-4B-Q4_K_M.gguf",
         "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf", "2.7 GB",
         2740937888L, "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4")
     val GEMMA = Spec("gemma", "Gemma 3n E2B Q4_K_M (comparison arm)", "gemma-3n-E2B-it-Q4_K_M.gguf",

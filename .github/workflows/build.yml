@@ -33,4 +33,4 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           gh release delete spike-v6 --yes --cleanup-tag || true
-          gh release create spike-v6 llamabro-spike-v6-debug.apk --title "Llama Bro Spike v6" --notes "v6 uses Qwen3.5-2B Q4_K_M as the primary brain, with a 4096→2048 context memory ladder, Q4_0 KV cache, 128 MiB memory reserve, batch 256, zero RAM cache/checkpoints, and largeHeap. Keeps the pinned signing key so v6 installs over v5 and preserves app data/models/token."
+          gh release create spike-v6 llamabro-spike-v6-debug.apk --title "Llama Bro Spike v6" --notes "v6 retries the SAME Qwen3.5-4B Q4_K_M first: foreground-service probe (top-app priority), largeHeap, memoryReserveMib 128 (SDK default 512 was deducted from budget), context ladder 4096 to 2048, KV Q4_0, batch 256, ActivityManager MemoryInfo/memoryClass captured. Only if 4B still fails does it download and test Qwen3.5-2B fallback. Pinned signing key; installs over v5."

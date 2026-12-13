@@ -12,10 +12,12 @@ before use. Interrupted downloads resume through `.part` files; a file that
 fails verification is deleted and downloaded once more. Status refreshes use a
 verified size/hash/mtime cache and do not rehash multi-gigabyte files.
 
-Qwen3.5-2B Q4_K_M is the primary brain (about 1.28 GB); the existing Qwen 4B
-file remains a selectable secondary arm under its original cache ID. Each
-backend remains explicitly pinned with `DevicePolicy.Only` and runs in a
-throwaway probe process. v6 records pre-load model integrity, `/proc/meminfo`
+The SAME Qwen3.5-4B Q4_K_M is retried first, now with the probe running as a
+foreground service (top-app priority) and largeHeap; only if 4B still cannot
+load/pass does the run download Qwen3.5-2B Q4_K_M (about 1.28 GB) as fallback
+and test it identically, both results in one JSON. Each backend remains
+explicitly pinned with `DevicePolicy.Only` and runs in a throwaway probe
+process. ActivityManager MemoryInfo and memoryClass are captured in results. v6 records pre-load model integrity, `/proc/meminfo`
 MemAvailable, and SDK fit estimates; it starts at `UpTo(4096)` and retries a
 load failure once at 2048. Loads use zero RAM cache and slot checkpoints,
 Q4_0 KV cache, 128 MiB memory reserve, `Warn` memory checks, batch/micro-batch
@@ -27,7 +29,7 @@ installed, it is tested as a comparison; v6 does not download Gemma in the
 one-button run.
 
 The kill criteria and ears flow remain unchanged apart from the phase-0 wording
-now identifying the 2B-class primary brain. Backend crashes are contained
+(4B-class phase-0 wording restored). Backend crashes are contained
 and reported; a crash result describes the observed model/backend/device and
 does not declare GGUF dead. The v4 signing key is retained so updates install
 in place and keep downloaded files and token.

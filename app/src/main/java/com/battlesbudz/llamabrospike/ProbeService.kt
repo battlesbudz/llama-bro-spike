@@ -1,6 +1,11 @@
 package com.battlesbudz.llamabrospike
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.Service
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
@@ -15,6 +20,21 @@ import java.io.File
 import java.io.FileOutputStream
 
 class ProbeService : Service() {
+    override fun onCreate() {
+        super.onCreate()
+        // Foreground service: top-app LMK priority instead of background :probe.
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(NotificationChannel("probe", "Brain probe", NotificationManager.IMPORTANCE_LOW))
+            val notif = Notification.Builder(this, "probe")
+                .setContentTitle("Llama Bro brain probe running")
+                .setContentText("Testing the brain on this phone's chips")
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setOngoing(true).build()
+            if (Build.VERSION.SDK_INT >= 34) startForeground(42, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            else startForeground(42, notif)
+        }
+    }
     override fun onBind(intent: Intent?): IBinder = ProbeBinder()
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
 

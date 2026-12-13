@@ -221,7 +221,7 @@ guard bypass by lying about memory.
 
 ## v6 changes
 
-- Primary brain Qwen3.5-2B Q4_K_M (downloaded/verified by Run test, ~1.28 GB);
+- Primary brain Qwen3.5-2B Q4_K_M fallback (see correction below);
   4B spec retained as secondary arm, installed file/cache preserved.
 - Memory config on every brain load and fit/budget estimate:
   ContextSize.UpTo ladder 4096, retry once at 2048 per backend on crash or
@@ -237,3 +237,25 @@ guard bypass by lying about memory.
   vs Faraday, ears, battery); phase-0 line now names the 2B-class primary.
 - versionCode 6, pinned signing key unchanged: installs over v5, models and
   token preserved.
+
+## v6 correction (Battles screenshots, 2026-12-12 22:56 EST)
+
+Device care: Memory 5.9/12 GB used (49%), Reserved 1.1 GB, background apps
+tiny (largest 255 MB), RAM Plus ON at 12 GB, storage 92% used. ~5 GB is
+genuinely free; the throttle is per-process priority/budget, not the phone.
+Budget formula verified in SDK bytecode: budget = max(1 MiB,
+(ActivityManager.MemoryInfo.availMem - threshold - sideFileBytes)/MiB
+- ramCacheMib - memoryReserveMib). It is NOT memoryClass/largeMemoryClass.
+MemoryCheck.Warn means the budget does not block the load; probe death is
+LMK/native allocation, so priority matters. v6 therefore retries the SAME
+Qwen3.5-4B Q4_K_M first with: probe as a foreground service (dataSync type,
+ongoing notification) instead of a background :probe process, largeHeap,
+memoryReserveMib 128, context ladder 4096->2048, KV Q4_0, batch 256.
+ActivityManager.MemoryInfo (availMem/totalMem/threshold/lowMemory) plus
+memoryClass/largeMemoryClass/isLowRamDevice are captured at test start and
+before every load. mmap: no ModelConfig knob exists in this SDK; the native
+llama.cpp build contains llama_mmap (mmap path present, default load mode),
+so weights are mmap'd by the runtime and cannot be toggled from Kotlin.
+Downsizing happens only if 4B still cannot load/pass in this configuration:
+the same Run test then downloads Qwen3.5-2B Q4_K_M and runs the identical
+ladder, with both results in one JSON (primary4B + fallback2B).

@@ -35,7 +35,7 @@ object Diagnostics {
         "Tool-call validity >= 90% on scripted set",
         "VoxNexus first word <= 1500 ms; WER on Battles's voice not materially worse than current path",
         "Ambient battery <= 3%/hour screen-off",
-        "Phase 0 kill: NPU+GPU wrong output AND CPU decode < 10 tok/s on 2B-class primary brain",
+        "Phase 0 kill: NPU+GPU wrong output AND CPU decode < 10 tok/s on 4B-class brain",
     )
 
     private val SANITY = listOf(
@@ -63,6 +63,7 @@ object Diagnostics {
         out.put("device", "${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
         out.put("android", Build.VERSION.RELEASE)
         out.put("memAvailableAtStart", memAvailable())
+        out.put("activityManagerMemory", activityManagerMemory(ctx))
         out.put("memAvailableNote", "Faraday/other resident apps reduce MemAvailable; closing them before Run test gives the brain more RAM (user choice)")
         val backends = JSONArray()
         val crashedBackends = mutableListOf<String>()
@@ -94,7 +95,7 @@ object Diagnostics {
             out.put("verdict", if (allCrashed) "FAIL: CPU, GPU, and NPU probes all crashed.$crashed Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText"
                 else "FAIL: no backend produced correct output.$crashed Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText")
             log(out.getString("verdict"))
-            if (spec == Models.QWEN2B) out.put("comparisonArm", runGemmaComparison(ctx, log))
+            if (spec == Models.QWEN) out.put("comparisonArm", runGemmaComparison(ctx, log))
             out.put("nativeLogTail", JSONArray(NativeLog.tail(ctx)))
             out.put("breadcrumbs", JSONArray(Breadcrumbs.tail(ctx)))
             return out
@@ -166,6 +167,19 @@ object Diagnostics {
             entries.put(runBackendWithLadder(ctx, Models.GEMMA, kind, log).first)
         }
         return JSONObject().put("status", "ran (already installed)").put("backends", entries)
+    }
+
+
+    fun activityManagerMemory(ctx: Context): JSONObject {
+        val am = ctx.getSystemService(android.app.ActivityManager::class.java)
+        val info = android.app.ActivityManager.MemoryInfo()
+        runCatching { am?.getMemoryInfo(info) }
+        return JSONObject()
+            .put("availMem", info.availMem).put("totalMem", info.totalMem)
+            .put("threshold", info.threshold).put("lowMemory", info.lowMemory)
+            .put("memoryClassMb", am?.memoryClass ?: -1)
+            .put("largeMemoryClassMb", am?.largeMemoryClass ?: -1)
+            .put("isLowRamDevice", am?.isLowRamDevice ?: false)
     }
 
     suspend fun probeBackend(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit, contextTokens: Int = 4096): JSONObject {
@@ -249,6 +263,7 @@ object Diagnostics {
         val mem = runCatching { File("/proc/meminfo").readLines().firstOrNull { it.startsWith("MemAvailable:") }?.trim() }
             .getOrNull()
         p.put("memAvailable", mem ?: JSONObject.NULL)
+        p.put("activityManagerMemory", activityManagerMemory(ctx))
         log("Pre-load $kind evidence: file=${f.length()} expected=${spec.expectedBytes}, sha256=${if (p.getBoolean("sha256Verified")) spec.sha256 else "unverified"}, sha256Verified=${p.getBoolean("sha256Verified")}, MemAvailable=${mem ?: "unavailable"}")
         fun persistEvidence() {
             runCatching {
@@ -377,6 +392,7 @@ object Diagnostics {
             override fun onServiceDisconnected(name: ComponentName?) { died.set(true) }
             override fun onBindingDied(name: ComponentName?) { died.set(true) }
         }
+        runCatching { appCtx.startService(Intent(appCtx, ProbeService::class.java)) }
         val bound = runCatching { appCtx.bindService(Intent(appCtx, ProbeService::class.java), conn, Context.BIND_AUTO_CREATE) }.getOrDefault(false)
         fun crash(stage: String): JSONObject {
             val tail = Breadcrumbs.tail(ctx)

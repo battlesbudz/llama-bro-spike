@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:label="Llama Bro Spike" android:theme="@style/Theme.Spike" android:allowBackup="false" android:largeHeap="true">
         <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
@@ -13,6 +14,6 @@
             </intent-filter>
         </activity>
         <service android:name=".AmbientService" android:exported="false" android:foregroundServiceType="microphone" />
-        <service android:name=".ProbeService" android:exported="false" android:process=":probe" />
+        <service android:name=".ProbeService" android:exported="false" android:process=":probe" android:foregroundServiceType="dataSync" />
     </application>
 </manifest>
