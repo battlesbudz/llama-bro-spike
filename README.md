@@ -1,11 +1,21 @@
-# Llama Bro Spike v6 (standalone, not Faraday) — one button
+# Llama Bro Spike v10 (standalone, not Faraday) — one button
 
-v6 updates v5 in place with the pinned spike signing key. The existing model
+v10 updates v9 in place with the pinned spike signing key. The existing model
 files and Hugging Face token stay in app storage. Install, open, and tap
 **Run test**. The app guides you through the VoxNexus license once, captures a
 copied Hugging Face read token (or accepts a pasted `hf_` token), downloads
 what it needs, runs the brain/backend diagnostics, asks you to read one sentence,
 then shows **Send result**.
+
+**You can leave the app during the test.** The whole run (downloads + brain
+matrix) lives in a foreground service with a wake lock; the ongoing
+notification shows the live stage and download %. Returning to the app shows
+live progress or the result. When the brain part finishes, a notification
+asks you to come back and read one sentence for the ears check. Downloads
+resume from partial files if the process is killed. **Stop test** (in the app
+or the notification) halts the run and keeps partial results and partial
+downloads. The v9 matrix is unchanged: Qwen2.5-3B control first, then
+Qwen3.5-4B, plain llama.cpp config (threads 6, batch 512, KV F16).
 
 Brain downloads are checked against their exact expected byte count and SHA-256
 before use. Interrupted downloads resume through `.part` files; a file that

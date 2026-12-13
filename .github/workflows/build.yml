@@ -20,17 +20,17 @@ jobs:
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Rename unique
-        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v9-debug.apk && ls -lh llamabro-spike-v9-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v10-debug.apk && ls -lh llamabro-spike-v10-debug.apk
       - name: Verify APK signing certificate
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           test -x "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs llamabro-spike-v9-debug.apk
+          "$APKSIGNER" verify --print-certs llamabro-spike-v10-debug.apk
       - uses: actions/upload-artifact@v4
-        with: { name: llamabro-spike-v9, path: llamabro-spike-v9-debug.apk }
+        with: { name: llamabro-spike-v10, path: llamabro-spike-v10-debug.apk }
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release delete spike-v9 --yes --cleanup-tag || true
-          gh release create spike-v9 llamabro-spike-v9-debug.apk --title "Llama Bro Spike v9" --notes "v9: decisive matrix. Known-good control Qwen2.5-3B Q4_K_M first, then Qwen3.5-4B, both plain-llama.cpp config (threads 6, batch/microBatch 512, KV F16 by omission; v6-v8 kv Q4_0 forced Flash Attention on). Decode measured on every backend; full timings (prompt/predicted tokens + rates) exported; native log Debug. Send result shares a JSON file via FileProvider (llama-bro-spike-v9-result-<timestamp>.json), never copy-paste text. Watchdogs, stop button, partial export, pinned signing; installs over v8."
+          gh release delete spike-v10 --yes --cleanup-tag || true
+          gh release create spike-v10 llamabro-spike-v10-debug.apk --title "Llama Bro Spike v10" --notes "v10: test keeps running when you leave the app (Battles directive). Whole run (downloads + Qwen2.5-3B control then Qwen3.5-4B matrix, plain llama.cpp config threads 6 batch 512 KV F16) moves into a foreground service with live-progress notification (stage + download %), wake lock held, resumable downloads hardened (.part fsynced, kept on truncation/network failure, Range resume + SHA-256 verify, 3 attempts), persisted test state/log so returning shows live progress or result, ears stage waits for you to reopen the app instead of recording silence. JSON file export via share sheet, Stop button + notification Stop, watchdogs, pinned signing; installs over v9."

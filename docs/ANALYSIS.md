@@ -399,3 +399,53 @@ Send result writes `llama-bro-spike-v9-result-<yyyyMMdd-HHmmss>.json`
 to cache/exports and shares it via FileProvider + Android share sheet
 (application/json, grant-read). No copy-paste text. Works mid-run /
 partial, same as v7/v8.
+
+# Spike v10: test keeps running when Battles leaves the app
+
+## Directive and root cause (2026-12-13)
+
+Battles: the test must keep running correctly if he leaves the app;
+downloads currently fail when leaving. Root cause: the whole run lived in
+MainActivity's coroutine scope with only FLAG_KEEP_SCREEN_ON. Leaving the
+app made the process cached/background: downloads stalled or the process
+was killed, and run state (progress, lastDiag, log) was activity memory.
+Only the brain probes were foreground services.
+
+## v10 changes
+
+- Whole run in TestService, a foreground service (dataSync|microphone
+  types, microphone-type refusal falls back to dataSync so downloads/brain
+  still run). Ongoing notification shows live stage + overall % and, during
+  downloads, file % + MB; tap opens the app, Stop action stops the test.
+  Manual More-options model downloads use the same service.
+- Partial wake lock (4 h cap, released on finish/stop) + best-effort Wi-Fi
+  lock held for the run: screen-off/app-switching does not stall downloads
+  or probes.
+- Persisted TestState (running/stage/detail/pct/awaitingEars/outcome +
+  5 s heartbeat), persisted test log, and diag/ASR results in preferences.
+  Returning to the app renders live progress or the finished verdict from
+  disk; Send result builds the JSON export entirely from persisted state,
+  so partial export works mid-run, after returning, and after process
+  death. A running state with a dead heartbeat reads as interrupted with
+  resume instructions instead of pretending to run.
+- START_STICKY: if the process is killed anyway, the system restarts the
+  service and the run resumes (downloads Range-resume; brain checks restart
+  with partials already saved). If foreground restart is refused, state is
+  marked interrupted and Run test resumes the downloads.
+- Downloader hardened: .part fsynced as it grows (trustworthy resume point
+  after process death); truncated stream/network failure KEEPS the .part
+  file (v9 deleted it, discarding gigabytes); .part deleted only when bytes
+  are proven wrong (oversize, invalid resume range, SHA-256 mismatch);
+  HTTP 416 with complete-size .part verifies/finalizes; Content-Range total
+  checked against pinned size; relative redirects resolved; cancellation
+  aborts promptly keeping .part. ensureModel: 3 attempts with backoff,
+  resuming between attempts. Range resume + pinned size/SHA-256 verify
+  unchanged in principle.
+- Ears stage waits for Battles: if the brain matrix finishes while he is
+  away, the service posts an alert ("open the app to read one sentence")
+  and waits (30 min cap, then ears recorded skipped-user-away) instead of
+  recording silence. Returning to the app releases it immediately.
+- Unchanged: v9 matrix/config (Qwen2.5-3B control then Qwen3.5-4B, plain
+  llama.cpp threads=6 batch=512 KV F16), watchdogs, Stop button, JSON file
+  export via share sheet (now llama-bro-spike-v10-result-<timestamp>.json),
+  pinned signing. versionCode 10; installs over v9, models/token preserved.

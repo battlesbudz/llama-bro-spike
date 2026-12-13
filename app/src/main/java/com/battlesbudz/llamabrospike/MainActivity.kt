@@ -37,17 +37,16 @@ class MainActivity : ComponentActivity() {
     private var chat: Conversation? = null
     private var selectedBrain = Models.QWEN
     private var selectedBackend = DeviceKind.Npu
-    private var lastDiag: JSONObject? = null
-    private var asrResult: JSONObject? = null
     @Volatile private var earsLive = false
     private lateinit var bigStatus: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var runBtn: Button
     private lateinit var stopBtn: Button
     private lateinit var sendBtn: Button
-    private var testJob: Job? = null
+    private var lastStateSignature = ""
+    private var lastLogLength = -1L
+    @Volatile private var stopRequested = false
     private lateinit var gateScroll: ScrollView
-    @Volatile private var testRunning = false
     private var pendingTestAfterPerm = false
     private lateinit var gateBtn: Button
     private lateinit var licenseConfirmBtn: Button
@@ -59,7 +58,7 @@ class MainActivity : ComponentActivity() {
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         log("Permissions: $res")
-        if (pendingTestAfterPerm) { pendingTestAfterPerm = false; startTest() }
+        if (pendingTestAfterPerm) { pendingTestAfterPerm = false; startTestService() }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -84,9 +83,9 @@ class MainActivity : ComponentActivity() {
             views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
 
-        root.addView(TextView(this).apply { text = "Llama Bro Spike v8"; textSize = 26f; setTextColor(Color.WHITE) })
+        root.addView(TextView(this).apply { text = "Llama Bro Spike v10"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v9 · Known-good control model first, then Qwen3.5, plain llama.cpp config. Stop test halts immediately; Send result shares a JSON file, even mid-run. Tap Run test; leave the app open on screen."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v10 · Known-good control model first, then Qwen3.5, plain llama.cpp config. The test runs in the background — you can leave the app; the notification shows progress. Come back when it asks you to read one sentence. Send result shares a JSON file, even mid-run."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -240,8 +239,13 @@ class MainActivity : ComponentActivity() {
         logView = TextView(this).apply { textSize = 13f; setTextColor(Color.rgb(200, 230, 200)); setTextIsSelectable(true) }
         root.addView(logView)
         refreshStatus()
+        logView.text = TestLog.tail(this)
+        lastLogLength = TestLog.length(this)
+        val testState = TestState.read(this)
+        val testLive = testState.running && (TestService.isRunningInProcess ||
+            !TestStateLogic.isStale(testState, System.currentTimeMillis()))
         val previousState = Breadcrumbs.readState(this)
-        val previousRunCrashed = BreadcrumbLogic.previousRunDied(previousState?.first)
+        val previousRunCrashed = BreadcrumbLogic.previousRunDied(previousState?.first) && !testLive
         if (previousRunCrashed) {
             val stage = previousState!!.second
             log(BreadcrumbLogic.formatDiedMessage(stage))
@@ -263,16 +267,72 @@ class MainActivity : ComponentActivity() {
             log("Gate restored: ${gateLocation()}.")
         }
         val saved = getSharedPreferences("spike", MODE_PRIVATE).getString("lastResultJson", null)
-        if (saved != null) {
-            sendBtn.isEnabled = true
-            if (!restoringGate && !previousRunCrashed) bigStatus.text = "Last test result is saved. Tap Send result, or Run test to redo it."
+        if (saved != null) sendBtn.isEnabled = true
+        if (testLive) {
+            log("Test is running in the background at ${testState.pct}% — ${testState.detail}")
+        } else if (testState.running) {
+            // Persisted running but heartbeat dead: process was killed.
+            log("Previous test was interrupted at stage ${testState.stage} (${testState.pct}%). Downloads resume from partial files.")
+            if (!restoringGate) bigStatus.text = "Last test was interrupted at ${testState.pct}% (${testState.stage}). Tap Run test — downloads resume where they left off. Partial results: Send result."
+        } else if (!restoringGate && !previousRunCrashed && saved != null) {
+            bigStatus.text = if (testState.outcome == "done" && testState.detail.isNotBlank()) testState.detail
+                else "Last test result is saved. Tap Send result, or Run test to redo it."
+        }
+        refreshTestUi(force = testLive)
+        // Live progress while this screen is open; the run itself is in
+        // TestService and does not depend on this activity existing.
+        scope.launch {
+            while (true) { delay(700); refreshTestUi() }
         }
         log("Ready. Tap Run test.")
     }
 
     private fun log(s: String) {
+        TestLog.append(this, s)
         runOnUiThread {
-            logView.text = (logView.text.toString() + "\n" + s).takeLast(12000)
+            if (::logView.isInitialized) {
+                logView.text = (logView.text.toString() + "\n" + s).takeLast(12000)
+                lastLogLength = TestLog.length(this)
+            }
+        }
+    }
+
+    /** Render persisted test state (live progress / result / interrupted). */
+    private fun refreshTestUi(force: Boolean = false) {
+        if (!::bigStatus.isInitialized) return
+        val state = TestState.read(this)
+        val now = System.currentTimeMillis()
+        val live = state.running && (TestService.isRunningInProcess || !TestStateLogic.isStale(state, now))
+        val interrupted = state.running && !live
+        val signature = "${state.running}|${state.awaitingEars}|${state.stage}|${state.pct}|${state.detail}|${state.outcome}|$live"
+        runBtn.isEnabled = !live
+        stopBtn.isEnabled = live
+        sendBtn.isEnabled = true
+        if (::logView.isInitialized && TestLog.length(this) != lastLogLength) {
+            lastLogLength = TestLog.length(this)
+            logView.text = TestLog.tail(this)
+        }
+        if (!force && signature == lastStateSignature) return
+        if (!force && lastStateSignature.isEmpty() && !state.running) { lastStateSignature = signature; return }
+        lastStateSignature = signature
+        if (stopRequested && live) return // Stop tapped; service is winding down
+        when {
+            live -> {
+                progressBar.progress = state.pct
+                bigStatus.text = "${state.detail}  (${state.pct}%)" +
+                    if (state.awaitingEars) "" else "\nYou can leave the app — it keeps running; progress is in the notification."
+                if (state.awaitingEars && TestService.activityForeground) TestService.earsReady(this)
+            }
+            interrupted -> {
+                progressBar.progress = state.pct
+                bigStatus.text = "Test interrupted at ${state.pct}% (${state.stage}) — the app process was killed. Tap Run test: downloads resume where they left off. Partial results: Send result."
+            }
+            state.outcome.isNotBlank() && state.detail.isNotBlank() -> {
+                progressBar.progress = state.pct
+                bigStatus.text = state.detail
+                stopRequested = false
+                refreshStatus()
+            }
         }
     }
 
@@ -298,62 +358,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun downloadModel(spec: Models.Spec) {
-        scope.launch {
-            runCatching { ensureModel(spec, 0, 100, spec.label) }
-                .onSuccess { log("${spec.label} installed and SHA-256 verified (${Models.file(this@MainActivity, spec).length()} bytes)") }
-                .onFailure { log("Download/integrity FAILED ${spec.label}: ${it.message}") }
-            refreshStatus()
+        // v10: even manual downloads run in the foreground service, so
+        // leaving the app does not kill them; progress is in the notification.
+        if (TestState.read(this).running && TestService.isRunningInProcess) {
+            log("A test/download is already running — watch the notification, or Stop it first."); return
         }
-    }
-
-    private fun setProgress(pct: Int, msg: String) {
-        runOnUiThread { progressBar.progress = pct.coerceIn(0, 100); bigStatus.text = "$msg  ($pct%)" }
-    }
-
-    private suspend fun ensureModel(spec: Models.Spec, from: Int, to: Int, plain: String) {
-        val f = Models.file(this, spec)
-        val part = File(f.parentFile, f.name + ".part")
-        if (Models.cacheVerified(this, spec, f)) { setProgress(to, "$plain already on the phone (verified)"); return }
-        if (f.exists()) {
-            val result = withContext(Dispatchers.IO) {
-                ModelIntegrity.verify(f, spec.expectedBytes, spec.sha256) { done, total ->
-                    log("Verifying ${spec.id}: ${done / 1_000_000}/${total / 1_000_000} MB")
-                }
-            }
-            if (result.verified) {
-                Models.rememberVerified(this, spec, f)
-                setProgress(to, "$plain already on the phone (verified)")
-                return
-            }
-            log("${spec.label} integrity mismatch: expected ${spec.expectedBytes} bytes / ${spec.sha256}; actual ${result.bytes} bytes / ${result.sha256}. Deleting and redownloading once.")
-            f.delete(); part.delete(); Models.clearVerified(this, spec)
-        }
-        var finalResult: ModelIntegrity.Result? = null
-        var lastFailure: Throwable? = null
-        for (attempt in 0..1) {
-            try {
-                setProgress(from, "Downloading $plain (${spec.approxGb})…")
-                val checked = Downloader.download(spec.url, f, expectedBytes = spec.expectedBytes,
-                    expectedSha256 = spec.sha256,
-                    onIntegrityProgress = { done, total -> log("Verifying ${spec.id}: ${done / 1_000_000}/${total / 1_000_000} MB") }) { done, total ->
-                    if (testJob?.isCancelled == true) throw CancellationException("stopped by user")
-                    if (total > 0) setProgress(from + ((to - from) * done / total).toInt(),
-                        "Downloading $plain… ${done / 1_000_000} of ${total / 1_000_000} MB")
-                }
-                if (checked?.verified == true) { finalResult = checked; break }
-                f.delete(); part.delete(); Models.clearVerified(this, spec)
-                lastFailure = IllegalStateException("Downloader completed without an integrity result for ${spec.label}")
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                lastFailure = e
-                if (attempt == 0 && part.exists() && part.length() != spec.expectedBytes) part.delete()
-            }
-            if (attempt == 0) log("Retrying ${spec.label} once after download/integrity failure.")
-        }
-        val verified = finalResult ?: throw IllegalStateException("${spec.label} failed integrity after one retry: ${lastFailure?.message ?: "unknown failure"}")
-        Models.rememberVerified(this, spec, f)
-        log("$plain installed: ${verified.bytes} bytes, SHA-256 ${verified.sha256} verified")
-        setProgress(to, "$plain installed and verified")
+        log("Downloading ${spec.label} in the background service — you can leave the app.")
+        TestService.downloadModel(this, spec)
     }
 
     private fun savedToken(): String? =
@@ -384,26 +395,6 @@ class MainActivity : ComponentActivity() {
         GateStep.LICENSE, GateStep.NOT_STARTED -> "license acceptance"
         GateStep.TOKEN -> "token creation"
         GateStep.COMPLETE -> "test setup complete"
-    }
-
-    private suspend fun downloadEarsSuspend(from: Int, to: Int) {
-        if (Ears.installed(this)) { setProgress(to, "VoxNexus ears already on the phone"); return }
-        val token = savedToken() ?: throw IllegalStateException("VoxNexus license step not done yet")
-        setProgress(from, "Downloading VoxNexus ears (27 MB)…")
-        val remote = withContext(Dispatchers.IO) { Ears.discoverRemote(token) }
-        val n = remote.size
-        remote.forEachIndexed { i, (url, name) ->
-            val f = File(Store.earsDir(this), name)
-            if (!(f.exists() && f.length() > 100)) {
-                Downloader.download(url, f, token) { done, total ->
-                    if (total > 0) setProgress(from + ((to - from) * (i + done.toDouble() / total) / n).toInt(),
-                        "Downloading VoxNexus ears…")
-                }
-            }
-        }
-        Ears.markInstalled(this)
-        transition(GateEvent.EarsInstalled)
-        log("Ears installed: ${Ears.LABEL}")
     }
 
     // ---- VoxNexus gate ----
@@ -504,6 +495,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        TestService.activityForeground = true
+        // Returning for the ears sentence releases the waiting service.
+        if (TestState.read(this).awaitingEars) TestService.earsReady(this)
+        if (::bigStatus.isInitialized) refreshTestUi(force = TestState.read(this).running)
         val p = getSharedPreferences("spike", MODE_PRIVATE)
         if (p.getBoolean("licensePageOpened", false)) {
             p.edit().remove("licensePageOpened").commit()
@@ -512,6 +507,17 @@ class MainActivity : ComponentActivity() {
             renderGate("License accepted. Tap Create token, then copy the hf_ token and return, or paste it below.")
         }
         clipboardCheck("resume")
+    }
+
+    override fun onDestroy() {
+        // The test run lives in TestService; only this screen's poll/UI work dies.
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onPause() {
+        TestService.activityForeground = false
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -523,7 +529,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runTest() {
-        if (testRunning) { bigStatus.text = "Test already running…"; log("Run test tapped: test already running."); return }
+        val state = TestState.read(this)
+        val live = state.running && (TestService.isRunningInProcess ||
+            !TestStateLogic.isStale(state, System.currentTimeMillis()))
+        if (live) {
+            bigStatus.text = "Test already running (${state.pct}%) — ${state.detail}\nYou can leave the app; progress is in the notification."
+            log("Run test tapped: test already running in foreground service at ${state.pct}%.")
+            return
+        }
         if (!Ears.installed(this) && savedToken() == null) {
             transition(GateEvent.RunTestPressed)
             val msg = if (gateState.step == GateStep.LICENSE || gateState.step == GateStep.NOT_STARTED)
@@ -533,123 +546,36 @@ class MainActivity : ComponentActivity() {
             renderGate(msg)
             return
         }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        val need = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+            .filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (need.isNotEmpty()) {
             pendingTestAfterPerm = true
-            bigStatus.text = "Allow the microphone — the test asks you to read one sentence near the end."
-            permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            bigStatus.text = "Allow the microphone (one sentence near the end) and notifications (live progress while you are out of the app)."
+            permLauncher.launch(need.toTypedArray())
             return
         }
-        startTest()
+        startTestService()
     }
 
-    private fun startTest() {
-        if (testRunning) return
-        testRunning = true; diagLines = 0
-        runBtn.isEnabled = false; stopBtn.isEnabled = true; sendBtn.isEnabled = true // v7: partial results always sendable
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        testJob = scope.launch {
-            try {
-                Breadcrumbs.setState(this@MainActivity, "running", "test:start")
-                val memAvailable = runCatching { File("/proc/meminfo").readLines().firstOrNull { it.startsWith("MemAvailable:") }?.trim() }.getOrNull() ?: "unavailable"
-                log("Run test start: MemAvailable=$memAvailable. Faraday/other resident apps reduce MemAvailable; closing them before Run test gives the brain more RAM (user choice).")
-                if (!Ears.installed(this@MainActivity) && savedToken() == null) {
-                    Breadcrumbs.setState(this@MainActivity, "done", "test:prerequisites-missing")
-                    testRunning = false
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    transition(GateEvent.RunTestPressed)
-                    val msg = if (gateState.step == GateStep.LICENSE) "Missing VoxNexus license acceptance. Tap Accept VoxNexus license to continue."
-                        else "Missing VoxNexus token. Tap Create token or paste the hf_ token below."
-                    log("Test prerequisites missing: $msg")
-                    renderGate(msg)
-                    return@launch
-                }
-                // v9 decisive matrix: known-good conventional-arch control
-                // (Qwen2.5-3B Q4_K_M) first, then Qwen3.5-4B, both under
-                // plain-llama.cpp config (threads 6, batch 512, KV F16 by
-                // omission; v6-v8 kv Q4_0 forced Flash Attention on).
-                // Control fast + Qwen3.5 slow/crash = arch/backend issue.
-                // Both slow/crash = harness/SDK/device issue.
-                Breadcrumbs.mark(this@MainActivity, "download:control")
-                ensureModel(Models.CONTROL, 0, 30, "the known-good control brain (Qwen2.5-3B)")
-                Breadcrumbs.mark(this@MainActivity, "download:qwen")
-                ensureModel(Models.QWEN, 30, 55, "the Qwen 4B brain")
-                Breadcrumbs.mark(this@MainActivity, "download:embedder")
-                ensureModel(Models.EMBED, 55, 58, "the memory helper")
-                Breadcrumbs.mark(this@MainActivity, "download:ears")
-                downloadEarsSuspend(58, 63)
-                setProgress(63, "Testing the control brain first… leave it open")
-                Breadcrumbs.mark(this@MainActivity, "brain-diagnostics")
-                val diagControl = Diagnostics.runBrainChecks(this@MainActivity, Models.CONTROL, { line ->
-                    log(line); setProgress(63 + 12 * diagStep(line) / 10, "Testing control brain… $line")
-                }) { partial -> lastDiag = JSONObject().put("controlQwen25_3B", partial); autosavePartial() }
-                setProgress(76, "Now Qwen3.5-4B, same config…")
-                val diag4b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN, { line -> log(line) }) { partial ->
-                    lastDiag = JSONObject().put("controlQwen25_3B", diagControl).put("qwen35_4BPartial", partial); autosavePartial()
-                }
-                lastDiag = JSONObject().put("controlQwen25_3B", diagControl).put("qwen35_4B", diag4b)
-                    .put("verdict", "control Qwen2.5-3B: " + diagControl.optString("verdict") + " | Qwen3.5-4B: " + diag4b.optString("verdict"))
-                autosavePartial()
-                setProgress(90, "Ears next — get ready to read one sentence aloud")
-                Breadcrumbs.mark(this@MainActivity, "ears-asr")
-                asrResult = try { withTimeoutOrNull(60_000) { doAsrCheck() } ?: throw IllegalStateException("ears stage timed out after 60000 ms (watchdog)") }
-                catch (e: CancellationException) { throw e }
-                catch (e: Exception) {
-                    log("ASR check skipped/failed: ${e.message}")
-                    JSONObject().put("status", "failed").put("error", e.message)
-                        .put("earsModel", Ears.LABEL).put("voxnexusTested", true)
-                }
-                autosavePartial()
-                setProgress(100, "Done. Tap Send result.")
-                Breadcrumbs.setState(this@MainActivity, "done", "test:done")
-                val verdict = lastDiag?.optString("verdict") ?: ""
-                bigStatus.text = "Done. $verdict\nTap Send result."
-                getSharedPreferences("spike", MODE_PRIVATE).edit()
-                    .putString("lastResultJson", buildExport().toString()).apply()
-                sendBtn.isEnabled = true
-            } catch (e: CancellationException) {
-                autosavePartial()
-                Breadcrumbs.setState(this@MainActivity, "done", "test:stopped-by-user")
-                log("Test stopped by Battles (Stop test). Partial results kept; Send result works.")
-                bigStatus.text = "Stopped. Partial results kept — tap Send result, or Run test to start again."
-            } catch (e: Exception) {
-                autosavePartial()
-                Breadcrumbs.setState(this@MainActivity, "done", "test:stopped")
-                log("Test stopped: ${e.javaClass.simpleName}: ${e.message}")
-                if ((e.message ?: "").contains("401") || (e.message ?: "").contains("403")) {
-                    getSharedPreferences("spike", MODE_PRIVATE).edit().remove("hfToken").commit()
-                    transition(GateEvent.TokenRefused)
-                    val msg = "Hugging Face refused that token (401/403). Create another token or re-open the license page."
-                    log("Token refused (401/403); license acceptance retained. Returning to token step.")
-                    renderGate(msg)
-                    return@launch
-                }
-                bigStatus.text = "Stopped: ${e.message}\nTap Run test again — downloads pick up where they left off."
-            } finally {
-                testRunning = false; runBtn.isEnabled = true; stopBtn.isEnabled = false; sendBtn.isEnabled = true; testJob = null
-                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                refreshStatus()
-            }
-        }
+    private fun startTestService() {
+        stopRequested = false
+        lastStateSignature = ""
+        log("Starting test in foreground service. You can leave the app — downloads and testing continue, progress is in the notification. Come back when it asks you to read one sentence.")
+        bigStatus.text = "Test starting… You can leave the app; progress is in the notification."
+        runBtn.isEnabled = false; stopBtn.isEnabled = true; sendBtn.isEnabled = true
+        TestService.start(this)
     }
 
-    /** Stop test (v8): halt immediately, kill the probe, keep partials. */
+    /** Stop test: service halts, probe is killed, partials + partial downloads kept. */
     private fun stopTest() {
-        if (!testRunning) { log("Stop test tapped: no test running."); return }
-        log("Stop test tapped — halting run, killing probe process, keeping partial results.")
-        // Kill the foreground probe first so a glacial native stage dies now,
-        // not at its watchdog limit.
-        runCatching { stopService(Intent(this, ProbeService::class.java)) }
-        runCatching { getSystemService(android.app.ActivityManager::class.java)?.killBackgroundProcesses(packageName) }
-        testJob?.cancel(CancellationException("stopped by user"))
-        autosavePartial()
-        Breadcrumbs.setState(this, "done", "test:stopped-by-user")
-        testRunning = false; runBtn.isEnabled = true; stopBtn.isEnabled = false; sendBtn.isEnabled = true
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        bigStatus.text = "Stopped. Partial results kept — tap Send result, or Run test to start again."
+        val state = TestState.read(this)
+        if (!state.running) { log("Stop test tapped: no test running."); return }
+        log("Stop test tapped — halting service run, killing probe process, keeping partial results and partial downloads.")
+        stopRequested = true
+        TestService.stop(this)
+        runBtn.isEnabled = true; stopBtn.isEnabled = false; sendBtn.isEnabled = true
+        bigStatus.text = "Stopping… Partial results kept — tap Send result, or Run test to start again (downloads resume)."
     }
-
-    private var diagLines = 0
-    private fun diagStep(line: String): Int { if (line.startsWith("==")) diagLines++; return diagLines.coerceAtMost(10) }
 
     private fun runDiag() {
         if (!Models.installed(this, selectedBrain)) { log("Download ${selectedBrain.label} first."); return }
@@ -657,60 +583,26 @@ class MainActivity : ComponentActivity() {
             Breadcrumbs.setState(this@MainActivity, "running", "diagnostics:start")
             log("Running diagnostics on ${selectedBrain.label} in probe processes (a backend crash is contained and recorded). A few minutes is normal.")
             runCatching { Diagnostics.runBrainChecks(this@MainActivity, selectedBrain, log = { log(it) }) }
-                .onSuccess { lastDiag = it; Breadcrumbs.setState(this@MainActivity, "done", "diagnostics:done"); log("Diagnostics done. Export the JSON and send it back.") }
+                .onSuccess { ResultExport.saveDiag(this@MainActivity, it); ResultExport.autosave(this@MainActivity); Breadcrumbs.setState(this@MainActivity, "done", "diagnostics:done"); log("Diagnostics done. Export the JSON and send it back.") }
                 .onFailure { Breadcrumbs.setState(this@MainActivity, "done", "diagnostics:failed"); log("Diagnostics FAILED: ${it.javaClass.simpleName}: ${it.message}") }
             refreshStatus()
         }
     }
 
-    private fun buildExport(): JSONObject {
-        val root = JSONObject()
-        root.put("spike", "llama-bro-spike v9 one-button")
-        root.put("exportedAtMs", System.currentTimeMillis())
-        root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
-        root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))
-        root.put("asrCheck", asrResult ?: JSONObject().put("status", "not run"))
-        root.put("earsModel", Ears.LABEL)
-        root.put("voxnexusTested", asrResult != null)
-        root.put("battery", Diagnostics.batteryReport(this))
-        root.put("nativeLogTail", org.json.JSONArray(NativeLog.tail(this)))
-        root.put("transcriptCount", Store.all(this).size)
-        root.put("breadcrumbs", org.json.JSONArray(Breadcrumbs.tail(this)))
-        root.put("partial", testRunning || lastDiag == null)
-        root.put("testRunning", testRunning)
-        Breadcrumbs.readState(this)?.let { root.put("runState", JSONObject().put("state", it.first).put("stage", it.second).put("stageStartMs", it.third)) }
-        if (::logView.isInitialized) root.put("logTail", logView.text.toString().takeLast(8000))
-        val partials = JSONObject()
-        filesDir.listFiles()?.filter { it.name.startsWith("probe-partial-") || it.name.startsWith("probe-evidence-") }
-            ?.forEach { f -> runCatching { partials.put(f.name, JSONObject(f.readText())) } }
-        root.put("partialProbeFiles", partials)
-        val prefs = getSharedPreferences("spike", MODE_PRIVATE)
-        prefs.getString("lastCrashStage", null)?.let { root.put("lastCrashStage", it) }
-        prefs.getString("lastCrashBreadcrumbs", null)?.let { root.put("lastCrashBreadcrumbs", it) }
-        return root
-    }
-
-    private fun autosavePartial() {
-        runCatching {
-            getSharedPreferences("spike", MODE_PRIVATE).edit()
-                .putString("lastResultJson", buildExport().toString()).apply()
-            val f = File(filesDir, "last-result.json"); val temp = File(filesDir, "last-result.json.tmp")
-            temp.writeText(buildExport().toString(2)); if (!temp.renameTo(f)) { f.delete(); temp.renameTo(f) }
-        }
-    }
+    private fun buildExport(): JSONObject = ResultExport.build(this)
 
     private fun exportJson() {
-        // v9 (Battles directive): share a JSON FILE like Faraday
+        // v9/v10 (Battles directive): share a JSON FILE like Faraday
         // diagnostics, never long copy-paste text. Always exports whatever
         // exists right now — mid-run, frozen stage, partials included.
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val dir = File(cacheDir, "exports").apply { mkdirs() }
-        val file = File(dir, "llama-bro-spike-v9-result-$stamp.json")
+        val file = File(dir, "llama-bro-spike-v10-result-$stamp.json")
         file.writeText(buildExport().toString(2))
         val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "application/json"
-            putExtra(Intent.EXTRA_SUBJECT, "Llama Bro Spike v9 result")
+            putExtra(Intent.EXTRA_SUBJECT, "Llama Bro Spike v10 result")
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -784,46 +676,14 @@ class MainActivity : ComponentActivity() {
     private fun runAsrCheck() {
         if (!Ears.installed(this)) { log("Ears not installed yet — Run test downloads them."); return }
         if (!ensurePerms()) { log("Grant microphone permission, then tap again."); return }
-        scope.launch { runCatching { asrResult = doAsrCheck() }.onFailure { log("ASR check FAILED: ${it.message}") }; refreshStatus() }
-    }
-
-    private suspend fun doAsrCheck(): JSONObject {
-        check(Ears.installed(this)) { "ears not installed" }
-        val reference = "The quick brown fox jumps over the lazy dog near the harbor"
-        return withContext(Dispatchers.Default) {
-            val rec = Ears.recognizer(this@MainActivity)
-            try {
-                val stream = rec.createStream()
-                runOnUiThread { bigStatus.text = "READ THIS ALOUD NOW:\n\"$reference\"" }
-                log("Recording 10 s — read: \"$reference\"")
-                val t0 = System.currentTimeMillis()
-                var firstPartialMs = -1L
-                var partial = ""
-                val ok = recordPcm(10) { chunk ->
-                    stream.acceptWaveform(chunk, 16000)
-                    while (rec.isReady(stream)) rec.decode(stream)
-                    val txt = rec.getResult(stream).text
-                    if (txt.isNotBlank() && firstPartialMs < 0) firstPartialMs = System.currentTimeMillis() - t0
-                    if (txt != partial) {
-                        partial = txt; log("  partial: $txt")
-                        val left = 10 - ((System.currentTimeMillis() - t0) / 1000).toInt()
-                        runOnUiThread { bigStatus.text = "Keep reading ($left s):\n\"$reference\"\nHeard: $txt" }
-                    }
+        scope.launch {
+            runCatching {
+                val r = TestRunner.asrCheck(this@MainActivity, ::log) { detail ->
+                    runOnUiThread { bigStatus.text = detail }
                 }
-                check(ok) { "microphone failed to initialize" }
-                stream.inputFinished()
-                while (rec.isReady(stream)) rec.decode(stream)
-                val finalText = rec.getResult(stream).text.trim()
-                stream.release()
-                val wer = Diagnostics.wer(reference, finalText)
-                log("ASR final: \"$finalText\"\nWER ${(wer * 100).toInt()}% · first partial ${firstPartialMs} ms (kill line 1500 ms)")
-                if (finalText.isNotBlank()) Store.add(this@MainActivity, finalText, "asr-check")
-                JSONObject()
-                    .put("reference", reference).put("hypothesis", finalText)
-                    .put("wer", wer).put("firstPartialMs", firstPartialMs)
-                    .put("passFirstWord1500ms", firstPartialMs in 0..1500)
-                    .put("earsModel", Ears.LABEL).put("voxnexusTested", true)
-            } finally { rec.release() }
+                ResultExport.saveAsr(this@MainActivity, r); ResultExport.autosave(this@MainActivity)
+            }.onFailure { log("ASR check FAILED: ${it.message}") }
+            refreshStatus()
         }
     }
 
