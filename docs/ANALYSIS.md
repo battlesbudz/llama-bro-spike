@@ -51,3 +51,32 @@ after activity recreation. Token capture commits `hfToken` and the completed
 gate state before starting the test. A 401/403 clears only `hfToken`, preserves
 license acceptance, and returns the user to token creation with a license
 re-open button.
+
+
+# Spike v4 install-over failure
+
+## Symptom and root cause
+
+On Fold 6, v3 would not install over v2. The signing certificate changed between
+builds: v2 had SHA-256 `edb4040b55832b7f0ec39c996c674e2f7f5125d16047a312201ec6fa460018e7`,
+while v3 had `95e9d6f84d2b28b3d8579b272674ae04e3a5479115b4f42d18a827c65c036e13`.
+`app/build.gradle.kts` had no `signingConfigs`, and the empty debug build type
+let Android Gradle Plugin use its default debug key. CI runs `assembleDebug` on
+a fresh `ubuntu-latest` runner each time, so each run generated a new
+`~/.android/debug.keystore` and certificate. The versionCode was not the cause:
+v2 was 2, v3 was 3, and v4 is 4.
+
+The v2 private key existed only on its ephemeral runner and is unrecoverable,
+so one uninstall of v2 is unavoidable before installing v4.
+
+## Fix and signing identity
+
+The spike now commits `app/spike-debug.p12`, a PKCS12 keystore with alias
+`androiddebugkey` and the standard debug passwords (`android`). It is assigned
+to both debug and release build types. Its certificate SHA-256 fingerprint is
+`2E:5A:A3:24:D1:AB:F0:1D:4E:1B:C5:DF:23:31:76:2E:F9:08:3D:70:59:61:EA:33:CD:2E:A0:3A:59:61:39:DC`.
+
+This key is spike-only. The repository is public, so anyone can sign as this
+spike. Never reuse it for Faraday or any production app; this package ID is
+spike-only. All future builds must keep using this keystore, or install-over
+updates will break again.

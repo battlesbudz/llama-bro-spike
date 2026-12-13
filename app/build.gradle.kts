@@ -10,13 +10,28 @@ android {
         applicationId = "com.battlesbudz.llamabrospike"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0-spike3"
+        versionCode = 4
+        versionName = "0.4.0-spike4"
         ndk { abiFilters += "arm64-v8a" }
     }
+    // Spike-only committed debug key; never reuse for Faraday or production. It lets CI builds install over each other.
+    signingConfigs {
+        create("spikeDebug") {
+            storeFile = file("spike-debug.p12")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+            storeType = "PKCS12"
+        }
+    }
     buildTypes {
-        release { isMinifyEnabled = false }
-        debug { }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("spikeDebug")
+        }
+        debug {
+            signingConfig = signingConfigs.getByName("spikeDebug")
+        }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     packaging { jniLibs { useLegacyPackaging = true } }

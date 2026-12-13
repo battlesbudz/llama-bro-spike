@@ -1,4 +1,8 @@
-# Llama Bro Spike v3 (standalone, not Faraday) — one button
+# Llama Bro Spike v4 (standalone, not Faraday) — one button
+
+If an older Llama Bro Spike is installed, uninstall it once before installing v4.
+Old builds used throwaway signing keys, and nothing downloaded is lost. After v4,
+updates install in place.
 
 Install, open, and tap **Run test**. The app guides you through the VoxNexus
 license once and remembers that step. Tap **Create token**, create a Hugging Face
