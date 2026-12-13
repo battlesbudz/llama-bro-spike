@@ -79,9 +79,9 @@ class MainActivity : ComponentActivity() {
             views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
 
-        root.addView(TextView(this).apply { text = "Llama Bro Spike v4"; textSize = 26f; setTextColor(Color.WHITE) })
+        root.addView(TextView(this).apply { text = "Llama Bro Spike v5"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v4 · Tap Run test. First run downloads about 2.8 GB; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v5 · Tap Run test. First run downloads about 2.8 GB; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -234,7 +234,8 @@ class MainActivity : ComponentActivity() {
             log(BreadcrumbLogic.formatDiedMessage(stage))
             val tail = Breadcrumbs.tail(this).joinToString("\n")
             log("Breadcrumbs:\n$tail")
-            bigStatus.text = "Last run died at: $stage. Tap Run test — v4 contains backend crashes and continues automatically."
+            log("Native log tail:\n${NativeLog.tail(this).joinToString("\n")}")
+            bigStatus.text = "Last run died at: $stage. Tap Run test — v5 contains backend crashes and continues automatically."
             getSharedPreferences("spike", MODE_PRIVATE).edit().putString("lastCrashStage", stage)
                 .putString("lastCrashBreadcrumbs", tail).commit()
             Breadcrumbs.setState(this, "crashed-reported", stage)
@@ -284,13 +285,9 @@ class MainActivity : ComponentActivity() {
 
     private fun downloadModel(spec: Models.Spec) {
         scope.launch {
-            log("Downloading ${spec.label} (${spec.approxGb})…")
-            runCatching {
-                Downloader.download(spec.url, Models.file(this@MainActivity, spec)) { done, total ->
-                    if (total > 0) log("  ${spec.id}: ${done * 100 / total}% (${done / 1_000_000} MB)")
-                }
-            }.onSuccess { log("${spec.label} installed (${Models.file(this@MainActivity, spec).length() / 1_000_000} MB)") }
-                .onFailure { log("Download FAILED ${spec.label}: ${it.message}") }
+            runCatching { ensureModel(spec, 0, 100, spec.label) }
+                .onSuccess { log("${spec.label} installed and SHA-256 verified (${Models.file(this@MainActivity, spec).length()} bytes)") }
+                .onFailure { log("Download/integrity FAILED ${spec.label}: ${it.message}") }
             refreshStatus()
         }
     }
@@ -300,13 +297,47 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun ensureModel(spec: Models.Spec, from: Int, to: Int, plain: String) {
-        if (Models.installed(this, spec)) { setProgress(to, "$plain already on the phone"); return }
-        setProgress(from, "Downloading $plain (${spec.approxGb})…")
-        Downloader.download(spec.url, Models.file(this, spec)) { done, total ->
-            if (total > 0) setProgress(from + ((to - from) * done / total).toInt(),
-                "Downloading $plain… ${done / 1_000_000} of ${total / 1_000_000} MB")
+        val f = Models.file(this, spec)
+        val part = File(f.parentFile, f.name + ".part")
+        if (Models.cacheVerified(this, spec, f)) { setProgress(to, "$plain already on the phone (verified)"); return }
+        if (f.exists()) {
+            val result = withContext(Dispatchers.IO) {
+                ModelIntegrity.verify(f, spec.expectedBytes, spec.sha256) { done, total ->
+                    log("Verifying ${spec.id}: ${done / 1_000_000}/${total / 1_000_000} MB")
+                }
+            }
+            if (result.verified) {
+                Models.rememberVerified(this, spec, f)
+                setProgress(to, "$plain already on the phone (verified)")
+                return
+            }
+            log("${spec.label} integrity mismatch: expected ${spec.expectedBytes} bytes / ${spec.sha256}; actual ${result.bytes} bytes / ${result.sha256}. Deleting and redownloading once.")
+            f.delete(); part.delete(); Models.clearVerified(this, spec)
         }
-        log("$plain installed")
+        var finalResult: ModelIntegrity.Result? = null
+        var lastFailure: Throwable? = null
+        for (attempt in 0..1) {
+            try {
+                setProgress(from, "Downloading $plain (${spec.approxGb})…")
+                val checked = Downloader.download(spec.url, f, expectedBytes = spec.expectedBytes,
+                    expectedSha256 = spec.sha256,
+                    onIntegrityProgress = { done, total -> log("Verifying ${spec.id}: ${done / 1_000_000}/${total / 1_000_000} MB") }) { done, total ->
+                    if (total > 0) setProgress(from + ((to - from) * done / total).toInt(),
+                        "Downloading $plain… ${done / 1_000_000} of ${total / 1_000_000} MB")
+                }
+                if (checked?.verified == true) { finalResult = checked; break }
+                f.delete(); part.delete(); Models.clearVerified(this, spec)
+                lastFailure = IllegalStateException("Downloader completed without an integrity result for ${spec.label}")
+            } catch (e: Exception) {
+                lastFailure = e
+                if (attempt == 0 && part.exists() && part.length() != spec.expectedBytes) part.delete()
+            }
+            if (attempt == 0) log("Retrying ${spec.label} once after download/integrity failure.")
+        }
+        val verified = finalResult ?: throw IllegalStateException("${spec.label} failed integrity after one retry: ${lastFailure?.message ?: "unknown failure"}")
+        Models.rememberVerified(this, spec, f)
+        log("$plain installed: ${verified.bytes} bytes, SHA-256 ${verified.sha256} verified")
+        setProgress(to, "$plain installed and verified")
     }
 
     private fun savedToken(): String? =
@@ -576,7 +607,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildExport(): JSONObject {
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v4 one-button")
+        root.put("spike", "llama-bro-spike v5 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))
@@ -584,6 +615,7 @@ class MainActivity : ComponentActivity() {
         root.put("earsModel", Ears.LABEL)
         root.put("voxnexusTested", asrResult != null)
         root.put("battery", Diagnostics.batteryReport(this))
+        root.put("nativeLogTail", org.json.JSONArray(NativeLog.tail(this)))
         root.put("transcriptCount", Store.all(this).size)
         root.put("breadcrumbs", org.json.JSONArray(Breadcrumbs.tail(this)))
         val prefs = getSharedPreferences("spike", MODE_PRIVATE)

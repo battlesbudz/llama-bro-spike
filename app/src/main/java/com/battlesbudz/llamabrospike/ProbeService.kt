@@ -51,6 +51,7 @@ class ProbeService : Service() {
                 when (phase) {
                     "backend" -> Diagnostics.probeBackend(this, spec, kind, log)
                     "deep" -> Diagnostics.probeDeep(this, spec, kind, log)
+                    "control-embedder" -> Diagnostics.probeEmbedder(this, log)
                     else -> throw IllegalArgumentException("Unknown phase $phase")
                 }
             } finally { watchdog.interrupt() }
@@ -58,7 +59,8 @@ class ProbeService : Service() {
             Breadcrumbs.mark(this, "probe:$phase:$backendName:done")
         } catch (e: Exception) {
             writeResult(resultFile, JSONObject().put("requestedBackend", backendName).put("crashed", false)
-                .put("sanity", "FAIL: ${e.javaClass.simpleName}: ${e.message}"))
+                .put("sanity", "FAIL: ${e.javaClass.simpleName}: ${e.message}")
+                .put("nativeLogTail", org.json.JSONArray(NativeLog.tail(this))))
         } finally { Process.killProcess(Process.myPid()) }
     }
 

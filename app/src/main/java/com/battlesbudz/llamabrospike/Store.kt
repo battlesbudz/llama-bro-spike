@@ -72,14 +72,34 @@ object Store {
 }
 
 object Models {
-    data class Spec(val id: String, val label: String, val fileName: String, val url: String, val approxGb: String)
+    data class Spec(val id: String, val label: String, val fileName: String, val url: String, val approxGb: String,
+                    val expectedBytes: Long, val sha256: String)
     val QWEN = Spec("qwen", "Qwen3.5-4B Q4_K_M (primary brain)", "Qwen3.5-4B-Q4_K_M.gguf",
-        "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf", "2.7 GB")
+        "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf", "2.7 GB",
+        2740937888L, "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4")
     val GEMMA = Spec("gemma", "Gemma 3n E2B Q4_K_M (comparison arm)", "gemma-3n-E2B-it-Q4_K_M.gguf",
-        "https://huggingface.co/unsloth/gemma-3n-E2B-it-GGUF/resolve/main/gemma-3n-E2B-it-Q4_K_M.gguf", "3.0 GB")
+        "https://huggingface.co/unsloth/gemma-3n-E2B-it-GGUF/resolve/main/gemma-3n-E2B-it-Q4_K_M.gguf", "3.0 GB",
+        3026881888L, "189d42b4303cb1078ea8d00963f437cd6d884069b7ba2ba80b38cd09585dc415")
     val EMBED = Spec("embed", "bge-small-en-v1.5 q8_0 (memory embeddings)", "bge-small-en-v1.5-q8_0.gguf",
-        "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf", "37 MB")
+        "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf", "37 MB",
+        36806944L, "ec38e8da142596baa913124ae50550de284b6916bf59577ef2f0cb9660c2f514")
     val ALL = listOf(QWEN, GEMMA, EMBED)
     fun file(ctx: Context, spec: Spec) = File(Store.modelsDir(ctx), spec.fileName)
-    fun installed(ctx: Context, spec: Spec): Boolean = file(ctx, spec).let { it.exists() && it.length() > 1_000_000 }
+    private fun verifiedKey(spec: Spec, field: String) = "verified_${spec.id}_$field"
+    fun cacheVerified(ctx: Context, spec: Spec, f: File = file(ctx, spec)): Boolean {
+        val p = ctx.getSharedPreferences("spike", Context.MODE_PRIVATE)
+        return f.isFile && ModelIntegrity.cacheMatches(spec.expectedBytes, spec.sha256, f.length(), f.lastModified(),
+            p.getLong(verifiedKey(spec, "size"), -1), p.getLong(verifiedKey(spec, "mtime"), -1),
+            p.getString(verifiedKey(spec, "sha256"), null))
+    }
+    fun rememberVerified(ctx: Context, spec: Spec, f: File = file(ctx, spec)) {
+        ctx.getSharedPreferences("spike", Context.MODE_PRIVATE).edit()
+            .putLong(verifiedKey(spec, "size"), f.length()).putLong(verifiedKey(spec, "mtime"), f.lastModified())
+            .putString(verifiedKey(spec, "sha256"), spec.sha256).commit()
+    }
+    fun clearVerified(ctx: Context, spec: Spec) {
+        ctx.getSharedPreferences("spike", Context.MODE_PRIVATE).edit()
+            .remove(verifiedKey(spec, "size")).remove(verifiedKey(spec, "mtime")).remove(verifiedKey(spec, "sha256")).commit()
+    }
+    fun installed(ctx: Context, spec: Spec): Boolean = cacheVerified(ctx, spec)
 }

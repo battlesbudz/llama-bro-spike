@@ -20,17 +20,17 @@ jobs:
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Rename unique
-        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v4-debug.apk && ls -lh llamabro-spike-v4-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v5-debug.apk && ls -lh llamabro-spike-v5-debug.apk
       - name: Verify APK signing certificate
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           test -x "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs llamabro-spike-v4-debug.apk
+          "$APKSIGNER" verify --print-certs llamabro-spike-v5-debug.apk
       - uses: actions/upload-artifact@v4
-        with: { name: llamabro-spike-v4, path: llamabro-spike-v4-debug.apk }
+        with: { name: llamabro-spike-v5, path: llamabro-spike-v5-debug.apk }
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release delete spike-v4 --yes --cleanup-tag || true
-          gh release create spike-v4 llamabro-spike-v4-debug.apk --title "Llama Bro Spike v4" --notes "v4: pinned signing key so updates install in place, plus NPU/backend crash containment (each backend runs in a throwaway probe process; a crash is recorded and the test continues to GPU/CPU). If v2 or v3 is installed, uninstall it once first (old builds used throwaway signing keys; downloaded models and token delete with it and redo once). After v4, updates install in place. One-button flow: accept the VoxNexus license once, create and copy a Hugging Face token for automatic capture, or paste it in the main screen. Then the test downloads what it needs, runs, and asks you to read the sentence."
+          gh release delete spike-v5 --yes --cleanup-tag || true
+          gh release create spike-v5 llamabro-spike-v5-debug.apk --title "Llama Bro Spike v5" --notes "v5 diagnoses the Fold 6 Qwen load crashes with exact model size/SHA-256 verification, memory-aware UpTo context, zero RAM cache/checkpoints, Info native log capture, pre-load memory/fit evidence, CPU→GPU→NPU probes, and an installed-only Gemma comparison. Keeps the v4 signing key so v4 updates in place and preserves models/token."

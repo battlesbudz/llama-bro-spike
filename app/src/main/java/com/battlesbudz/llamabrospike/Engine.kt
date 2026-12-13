@@ -33,8 +33,13 @@ object Engine {
     var backendLabel: String = ""; private set
     val toolLog = mutableListOf<String>()
 
-    fun llama(ctx: Context): LlamaBro =
-        llama ?: LlamaBro.create(ctx.applicationContext).also { llama = it }
+    fun llama(ctx: Context): LlamaBro = llama ?: LlamaBro.create(
+        ctx.applicationContext,
+        LlamaBroConfig {
+            logLevel = LogLevel.Info
+            logger = Logger { level, message -> NativeLog.append(ctx.applicationContext, level, message) }
+        },
+    ).also { llama = it }
 
     suspend fun loadBrain(ctx: Context, spec: Models.Spec, kind: DeviceKind): Model {
         closeBrain()
@@ -42,7 +47,10 @@ object Engine {
         check(f.exists()) { "${spec.label} not downloaded yet" }
         val m = llama(ctx).loadModel(ModelSource.file(f.absolutePath)) {
             devicePolicy = DevicePolicy.Only(kind)
-            contextSize = ContextSize.Fixed(8192)
+            contextSize = ContextSize.UpTo(8192)
+            ramCacheMib = 0
+            checkpointsPerSlot = 0
+            kvCacheType = KvCacheType.Q8_0
             speculative = Speculative.Off
         }
         model = m; modelLabel = spec.label

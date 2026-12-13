@@ -10,9 +10,12 @@ import android.os.Parcel
 import android.os.BatteryManager
 import android.os.Build
 import com.suhel.llamabro.DeviceKind
+import com.suhel.llamabro.ModelSource
 import com.suhel.llamabro.conversation
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
@@ -61,9 +64,13 @@ object Diagnostics {
         out.put("android", Build.VERSION.RELEASE)
         val backends = JSONArray()
         val crashedBackends = mutableListOf<String>()
-        var bestKind: DeviceKind? = null
+        val passingKinds = mutableSetOf<DeviceKind>()
         var cpuTokS = -1.0
-        for (kind in listOf(DeviceKind.Npu, DeviceKind.Gpu, DeviceKind.Cpu)) {
+        val control = runProbe(ctx, "control-embedder", DeviceKind.Cpu, Models.EMBED, log)
+        out.put("embedderControl", control)
+        if (control.optBoolean("crashed")) log("Embedder CPU control crashed; results indicate an engine/file-system level possibility, not a Qwen-only architecture conclusion.")
+
+        for (kind in listOf(DeviceKind.Cpu, DeviceKind.Gpu, DeviceKind.Npu)) {
             Breadcrumbs.mark(ctx, "backend:$kind:launch-probe")
             log("== Backend $kind (pinned, no fallback, probe process) ==")
             val entry = runProbe(ctx, "backend", kind, spec, log)
@@ -71,20 +78,26 @@ object Diagnostics {
                 val stage = entry.optString("crashStage", "unknown")
                 log("  $kind backend CRASHED at stage $stage — contained in probe process, app alive, continuing to next backend. No fallback was used for $kind.")
                 crashedBackends += "$kind crashed at $stage"
-            } else if (entry.optString("sanity") == "PASS" && bestKind == null) bestKind = kind
+            } else if (entry.optString("sanity") == "PASS") passingKinds += kind
             if (kind == DeviceKind.Cpu) cpuTokS = entry.optDouble("cpuDecodeTokPerSec", -1.0)
             backends.put(entry)
         }
         out.put("backends", backends)
+        val bestKind = listOf(DeviceKind.Npu, DeviceKind.Gpu, DeviceKind.Cpu).firstOrNull { it in passingKinds }
         if (bestKind == null) {
+            val allCrashed = backends.length() == 3 && crashedBackends.size == 3
             val crashed = if (crashedBackends.isEmpty()) "" else " Crashed: ${crashedBackends.joinToString(", ")}."
-            out.put("verdict", "FAIL: no backend produced correct output.$crashed GGUF path is not Faraday-grade on this phone with this brain.")
+            val controlText = if (control.optBoolean("crashed")) " Embedder control also crashed, pointing to an engine/file-system-level issue rather than Qwen architecture alone." else ""
+            out.put("verdict", if (allCrashed) "FAIL: CPU, GPU, and NPU probes all crashed.$crashed Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText"
+                else "FAIL: no backend produced correct output.$crashed Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText")
             log(out.getString("verdict"))
+            if (spec == Models.QWEN) out.put("comparisonArm", runGemmaComparison(ctx, log))
+            out.put("nativeLogTail", JSONArray(NativeLog.tail(ctx)))
             out.put("breadcrumbs", JSONArray(Breadcrumbs.tail(ctx)))
             return out
         }
         out.put("chosenBackend", bestKind.name)
-        log("Chosen backend (first passing, NPU>GPU>CPU): $bestKind")
+        log("Chosen backend (preferred passing backend, NPU>GPU>CPU): $bestKind")
         Breadcrumbs.mark(ctx, "deep:$bestKind:launch-probe")
         val deep = runProbe(ctx, "deep", bestKind, spec, log)
         if (deep.optBoolean("crashed")) {
@@ -111,19 +124,49 @@ object Diagnostics {
             out.put("verdict", verdicts.joinToString("; "))
         }
         log("VERDICT: ${out.optString("verdict")}")
+        out.put("nativeLogTail", JSONArray(NativeLog.tail(ctx)))
         out.put("breadcrumbs", JSONArray(Breadcrumbs.tail(ctx)))
         return out
+    }
+
+    private suspend fun runGemmaComparison(ctx: Context, log: (String) -> Unit): JSONObject {
+        val gemmaFile = Models.file(ctx, Models.GEMMA)
+        if (!gemmaFile.isFile) return JSONObject().put("status", "not-downloaded; skipped to keep the test bounded")
+        if (!Models.cacheVerified(ctx, Models.GEMMA, gemmaFile)) {
+            val checked = withContext(Dispatchers.IO) {
+                ModelIntegrity.verify(gemmaFile, Models.GEMMA.expectedBytes, Models.GEMMA.sha256) { done, total ->
+                    log("Verifying existing Gemma: ${done / 1_000_000}/${total / 1_000_000} MB")
+                }
+            }
+            if (!checked.verified) {
+                log("Existing Gemma integrity mismatch: expected ${Models.GEMMA.expectedBytes} bytes / ${Models.GEMMA.sha256}; actual ${checked.bytes} bytes / ${checked.sha256}. Deleting it and its partial file; comparison skipped.")
+                gemmaFile.delete(); File(gemmaFile.parentFile, gemmaFile.name + ".part").delete()
+                Models.clearVerified(ctx, Models.GEMMA)
+                return JSONObject().put("status", "existing file failed integrity; deleted, comparison skipped")
+            }
+            Models.rememberVerified(ctx, Models.GEMMA, gemmaFile)
+        }
+        log("Gemma comparison arm is already installed and verified; running CPU, GPU, NPU ladder.")
+        val entries = JSONArray()
+        for (kind in listOf(DeviceKind.Cpu, DeviceKind.Gpu, DeviceKind.Npu)) {
+            Breadcrumbs.mark(ctx, "comparison:gemma:backend:$kind:launch-probe")
+            entries.put(runProbe(ctx, "backend", kind, Models.GEMMA, log))
+        }
+        return JSONObject().put("status", "ran (already installed)").put("backends", entries)
     }
 
     suspend fun probeBackend(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit): JSONObject {
         val entry = JSONObject().put("requestedBackend", kind.name).put("crashed", false)
         try {
+            entry.put("preLoadEvidence", preLoadEvidence(ctx, spec, kind, log))
             Breadcrumbs.mark(ctx, "backend:$kind:load")
             val t0 = System.currentTimeMillis()
             val m = Engine.loadBrain(ctx, spec, kind)
             entry.put("loadMs", System.currentTimeMillis() - t0).put("loadReportDevice", m.loadReport.device.name)
                 .put("loadReportBackend", m.loadReport.backend).put("loadReportDeviceName", m.loadReport.deviceName)
                 .put("contextSize", m.loadReport.contextSize)
+                .put("contextReason", m.loadReport.contextReason ?: JSONObject.NULL)
+                .put("memoryWarning", m.loadReport.memoryWarning ?: JSONObject.NULL)
                 .put("attempts", JSONArray(m.loadReport.attempts.map { JSONObject().put("kind", it.kind.name)
                     .put("deviceName", it.deviceName ?: JSONObject.NULL).put("reason", it.reason) }))
             if (m.loadReport.device != kind) {
@@ -158,9 +201,90 @@ object Diagnostics {
         return entry
     }
 
+    suspend fun probeEmbedder(ctx: Context, log: (String) -> Unit): JSONObject {
+        val spec = Models.EMBED
+        val out = JSONObject().put("control", "embedder-cpu").put("crashed", false)
+        try {
+            Breadcrumbs.mark(ctx, "control:embedder-load")
+            out.put("preLoadEvidence", preLoadEvidence(ctx, spec, DeviceKind.Cpu, log))
+            val m = Engine.llama(ctx).loadModel(ModelSource.file(Models.file(ctx, spec).absolutePath)) {
+                task = com.suhel.llamabro.ModelTask.Embedding(com.suhel.llamabro.Pooling.Mean)
+                devicePolicy = com.suhel.llamabro.DevicePolicy.Only(DeviceKind.Cpu)
+                contextSize = com.suhel.llamabro.ContextSize.UpTo(512)
+                ramCacheMib = 0
+                checkpointsPerSlot = 0
+                kvCacheType = com.suhel.llamabro.KvCacheType.Q8_0
+            }
+            out.put("status", "PASS").put("loadReportDevice", m.loadReport.device.name)
+                .put("contextSize", m.loadReport.contextSize).put("contextReason", m.loadReport.contextReason ?: JSONObject.NULL)
+                .put("memoryWarning", m.loadReport.memoryWarning ?: JSONObject.NULL)
+            runCatching { m.closeAndJoin() }
+        } catch (e: Exception) {
+            out.put("status", "FAIL: ${e.javaClass.simpleName}: ${e.message}")
+            log("Embedder CPU control failed: ${e.javaClass.simpleName}: ${e.message}")
+        } finally { Engine.closeBrain() }
+        return out
+    }
+
+    private suspend fun preLoadEvidence(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit): JSONObject {
+        val f = Models.file(ctx, spec)
+        val p = JSONObject().put("modelFile", f.name).put("modelBytes", f.length())
+            .put("expectedBytes", spec.expectedBytes).put("sha256Expected", spec.sha256)
+            .put("sha256Verified", Models.cacheVerified(ctx, spec, f))
+        if (p.getBoolean("sha256Verified")) p.put("sha256Actual", spec.sha256)
+        val mem = runCatching { File("/proc/meminfo").readLines().firstOrNull { it.startsWith("MemAvailable:") }?.trim() }
+            .getOrNull()
+        p.put("memAvailable", mem ?: JSONObject.NULL)
+        log("Pre-load $kind evidence: file=${f.length()} expected=${spec.expectedBytes}, sha256=${if (p.getBoolean("sha256Verified")) spec.sha256 else "unverified"}, sha256Verified=${p.getBoolean("sha256Verified")}, MemAvailable=${mem ?: "unavailable"}")
+        fun persistEvidence() {
+            runCatching {
+                val sidecar = File(ctx.filesDir, "probe-evidence-${kind.name}-${spec.id}.json")
+                val temp = File(sidecar.parentFile, sidecar.name + ".tmp")
+                temp.writeText(p.toString())
+                if (!temp.renameTo(sidecar)) { sidecar.delete(); temp.renameTo(sidecar) }
+            }
+        }
+        persistEvidence()
+        Breadcrumbs.mark(ctx, "backend:$kind:estimate")
+        val fit = runCatching { Engine.llama(ctx).estimateFit(ModelSource.file(f.absolutePath)) {
+            devicePolicy = com.suhel.llamabro.DevicePolicy.Only(kind)
+            contextSize = com.suhel.llamabro.ContextSize.UpTo(8192)
+            ramCacheMib = 0
+            checkpointsPerSlot = 0
+            kvCacheType = com.suhel.llamabro.KvCacheType.Q8_0
+            speculative = com.suhel.llamabro.Speculative.Off
+        } }
+        fit.onSuccess { estimate ->
+            p.put("estimateFit", JSONObject().put("fits", estimate.fits).put("contextTokens", estimate.contextTokens)
+                .put("bytesAtMinimum", estimate.bytesAtMinimum).put("bytesAtCeiling", estimate.bytesAtCeiling))
+            log("estimateFit $kind: fits=${estimate.fits}, context=${estimate.contextTokens}, minimum=${estimate.bytesAtMinimum}, ceiling=${estimate.bytesAtCeiling}")
+        }.onFailure {
+            p.put("estimateFitError", "${it.javaClass.simpleName}: ${it.message}")
+            log("estimateFit $kind unavailable: ${it.javaClass.simpleName}: ${it.message}")
+        }
+        val budget = runCatching { Engine.llama(ctx).memoryBudgetBytes {
+            devicePolicy = com.suhel.llamabro.DevicePolicy.Only(kind)
+            contextSize = com.suhel.llamabro.ContextSize.UpTo(8192)
+            ramCacheMib = 0
+            checkpointsPerSlot = 0
+            kvCacheType = com.suhel.llamabro.KvCacheType.Q8_0
+            speculative = com.suhel.llamabro.Speculative.Off
+        } }
+        budget.onSuccess {
+            p.put("memoryBudgetBytes", it)
+            log("memoryBudget $kind: $it bytes")
+        }.onFailure {
+            p.put("memoryBudgetError", "${it.javaClass.simpleName}: ${it.message}")
+            log("memoryBudget $kind unavailable: ${it.javaClass.simpleName}: ${it.message}")
+        }
+        persistEvidence()
+        return p
+    }
+
     suspend fun probeDeep(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit): JSONObject {
         val out = JSONObject().put("crashed", false)
         try {
+            out.put("preLoadEvidence", preLoadEvidence(ctx, spec, kind, log))
             Breadcrumbs.mark(ctx, "deep:$kind:load")
             val m = Engine.loadBrain(ctx, spec, kind)
             Breadcrumbs.mark(ctx, "deep:$kind:sustained")
@@ -212,6 +336,7 @@ object Diagnostics {
         val logName = "probe-$phase-${kind.name}-$stamp.log"
         val resultFile = File(ctx.filesDir, resultName); val logFile = File(ctx.filesDir, logName)
         resultFile.delete(); logFile.delete()
+        File(ctx.filesDir, "probe-evidence-${kind.name}-${spec.id}.json").delete()
         val appCtx = ctx.applicationContext
         val died = AtomicBoolean(false)
         val conn = object : ServiceConnection {
@@ -232,10 +357,14 @@ object Diagnostics {
             val tail = Breadcrumbs.tail(ctx)
             ctx.getSharedPreferences("spike", Context.MODE_PRIVATE).edit().putString("lastCrashStage", stage)
                 .putString("lastCrashBreadcrumbs", tail.joinToString("\n")).commit()
-            val sanity = BreadcrumbLogic.crashSanityText(kind.name, stage)
+            val sanity = if (phase == "control-embedder")
+                "FAIL: embedder CPU control crashed at stage $stage (contained in probe process)"
+            else BreadcrumbLogic.crashSanityText(kind.name, stage)
             log(sanity)
-            return JSONObject().put("requestedBackend", kind.name).put("crashed", true)
+            return JSONObject().put("requestedBackend", kind.name).put("control", if (phase == "control-embedder") "embedder-cpu" else JSONObject.NULL).put("crashed", true)
                 .put("crashStage", stage).put("sanity", sanity).put("breadcrumbs", JSONArray(tail))
+                .put("preLoadEvidence", runCatching { JSONObject(File(ctx.filesDir, "probe-evidence-${kind.name}-${spec.id}.json").readText()) }.getOrNull() ?: JSONObject())
+                .put("nativeLogTail", JSONArray(NativeLog.tail(ctx)))
         }
         fun cleanup() { runCatching { appCtx.unbindService(conn) } }
         if (!bound) return crash("probe-bind-failed")
@@ -250,14 +379,14 @@ object Diagnostics {
             forwardLogs()
             if (resultFile.exists()) {
                 val parsed = runCatching { JSONObject(resultFile.readText()) }.getOrNull()
-                if (parsed != null) { forwardLogs(); cleanup(); logFile.delete(); resultFile.delete(); return parsed }
+                if (parsed != null) { forwardLogs(); cleanup(); parsed.put("nativeLogTail", JSONArray(NativeLog.tail(ctx))); logFile.delete(); resultFile.delete(); return parsed }
             }
             if (died.get()) {
                 repeat(5) {
                     delay(200)
                     if (resultFile.exists()) {
                         val parsed = runCatching { JSONObject(resultFile.readText()) }.getOrNull()
-                        if (parsed != null) { forwardLogs(); cleanup(); logFile.delete(); resultFile.delete(); return parsed }
+                        if (parsed != null) { forwardLogs(); cleanup(); parsed.put("nativeLogTail", JSONArray(NativeLog.tail(ctx))); logFile.delete(); resultFile.delete(); return parsed }
                     }
                 }
                 cleanup()

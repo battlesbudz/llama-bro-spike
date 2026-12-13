@@ -120,3 +120,64 @@ This key is spike-only. The repository is public, so anyone can sign as this
 spike. Never reuse it for Faraday or any production app; this package ID is
 spike-only. All future builds must keep using this keystore, or install-over
 updates will break again.
+
+
+# Spike v5: verified model and memory-aware crash diagnosis
+
+## v4 evidence
+
+Battles ran v4 twice on a Fold 6 (SM-F956U, Snapdragon 8 Gen 3, Android 17).
+The NPU, GPU, and CPU arms all died while loading the same Qwen3.5-4B
+Q4_K_M GGUF (2,740,937,888 bytes, `qwen35` architecture); the process
+containment worked and WER was 0. CPU failing too means this evidence does not
+isolate a backend defect. The published GGUF header was independently checked:
+426 tensors, 32 blocks, no MTP/nextn, and internally exact.
+
+## Hypotheses v5 distinguishes
+
+1. v4 never checked byte count or SHA-256. A truncated or resume-spliced GGUF
+   could be repeatedly handed to every backend and retained as installed.
+2. v4 forced `ContextSize.Fixed(8192)`, bypassing llamabro's memory fit logic.
+   On a 12 GB Fold 6, native allocation pressure or LMK termination can look
+   like the same binder death as a backend crash. Upstream measurements on a
+   16 GB OnePlus found an exact model/context load dropped MemAvailable by about
+   3.4–3.8 GB; the SDK's default 1,024 MiB RAM cache and eight roughly 50 MiB
+   slot checkpoints were omitted from that projection.
+3. All backends failing leaves model/file or shared engine failure plausible;
+   without a small CPU embedder control, v4 could not distinguish it from a
+   Qwen-specific path.
+
+## v5 changes
+
+- Qwen, Gemma, and embedder now have pinned exact sizes and SHA-256 digests.
+  Downloads validate expected bytes before finalizing; install checks stream a
+  SHA-256, evict bad existing files and `.part` files, retry once, and fail with
+  expected and actual values. A size/hash/mtime preference cache keeps normal
+  status refreshes from hashing multi-gigabyte models.
+- Brain loads use `ContextSize.UpTo(8192)`, `ramCacheMib = 0`,
+  `checkpointsPerSlot = 0`, and `KvCacheType.Q8_0`. Backend selection remains
+  pinned with `DevicePolicy.Only`; speculative decoding remains off.
+- Llamabro Info logs are timestamped into a capped app-private file. Every
+  probe result, including binder-death entries read by the main process, gets
+  the last 120 native log lines.
+- Before each backend load, diagnostics record model bytes and verified-cache
+  status, MemAvailable, and the SDK `estimateFit` result or its error. Load
+  reports include context size/reason and memory warning when available.
+- The ladder runs CPU, GPU, NPU to establish a CPU control first. Among passing
+  devices, chosen-backend preference remains NPU, GPU, CPU. A CPU embedder load
+  is recorded before the brain ladder. If all Qwen arms crash, verdict wording
+  reports the verified file and memory evidence and does not declare GGUF dead.
+  An already-installed verified Gemma gets the same backend ladder; otherwise
+  the comparison is explicitly skipped without downloading its 3 GB model.
+
+## What the v5 result can establish
+
+If the file verifies and CPU loads, the model bytes and shared engine path work
+for this device; differences on GPU/NPU then narrow the failure to those pinned
+backend paths. If CPU/GPU/NPU all crash with the verified file, recorded
+MemAvailable, fit estimate, context decision, and native tail provide evidence
+to separate memory pressure from a shared parser/runtime failure. If the
+embedder CPU control also crashes, the result points toward an engine or file
+system level failure rather than Qwen architecture alone. The measurements
+still describe this phone, these exact model files, and this SDK build; they do
+not establish GGUF as a format-wide failure.

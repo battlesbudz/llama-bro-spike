@@ -1,20 +1,31 @@
-# Llama Bro Spike v4 (standalone, not Faraday) — one button
+# Llama Bro Spike v5 (standalone, not Faraday) — one button
 
-If an older Llama Bro Spike (v2 or v3) is installed, uninstall it once before installing v4. Old builds used throwaway signing keys. Uninstalling deletes the downloaded models and saved token, so the license/token steps and downloads redo once. After v4, updates install in place and keep everything.
+v5 updates v4 in place with the pinned spike signing key. The existing model
+files and Hugging Face token stay in app storage. Install, open, and tap
+**Run test**. The app guides you through the VoxNexus license once, captures a
+copied Hugging Face read token (or accepts a pasted `hf_` token), downloads
+what it needs, runs the brain/backend diagnostics, asks you to read one sentence,
+then shows **Send result**.
 
-Backend crashes (for example the NPU) are contained in a probe process, recorded in the log and result, and the test continues automatically.
+Brain downloads are checked against their exact expected byte count and SHA-256
+before use. Interrupted downloads resume through `.part` files; a file that
+fails verification is deleted and downloaded once more. Status refreshes use a
+verified size/hash/mtime cache and do not rehash multi-gigabyte files.
 
-Install, open, and tap **Run test**. The app guides you through the VoxNexus
-license once and remembers that step. Tap **Create token**, create a Hugging Face
-read token, and tap Copy. On return, the app captures it from the clipboard; if
-clipboard capture does not work, paste the `hf_` token in the main gate area and
-tap **Save token**. Gate progress survives leaving the app or activity recreation.
+Each backend remains explicitly pinned with `DevicePolicy.Only` and runs in a
+throwaway probe process. v5 records pre-load model integrity, `/proc/meminfo`
+MemAvailable, and SDK fit estimates; it uses memory-aware `UpTo(8192)` context,
+zero RAM cache and slot checkpoints, Q8_0 KV cache, and saves SDK Info logs to
+app storage. Results include the last native log lines even when a probe dies.
+Backend order is CPU, GPU, then NPU for diagnosis; the chosen passing backend
+still follows NPU, GPU, CPU preference. If a verified Gemma model is already
+installed, it is tested as a comparison; v5 does not download Gemma in the
+one-button run.
 
-The app then downloads what it needs (Qwen3.5-4B brain, bge-small embedder, and
-VoxNexus-ASR-en-24M ears), runs backend/decode/TTFT/tool diagnostics, asks you to
-read one sentence aloud, shows the verdict, then **Send result**. Downloads
-resume if interrupted. Backend crashes are contained in a probe process,
-recorded, and the test continues automatically. No settings in the path.
+The kill criteria and ears flow remain unchanged. Backend crashes are contained
+and reported; a crash result describes the observed model/backend/device and
+does not declare GGUF dead. The v4 signing key is retained so updates install
+in place and keep downloaded files and token.
 
 Parakeet check (2026-12-11): no 27 MB equivalent exists. Smallest Parakeet is
 110M (~91 MB q4 GGUF / sherpa-onnx int8, offline, not streaming); TDT 0.6B is
