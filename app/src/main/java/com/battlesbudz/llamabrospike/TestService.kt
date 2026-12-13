@@ -17,6 +17,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -260,7 +261,8 @@ class TestService : Service() {
             log("Test stopped: ${e.javaClass.simpleName}: ${e.message}")
             if ((e.message ?: "").contains("401") || (e.message ?: "").contains("403")) {
                 getSharedPreferences("spike", MODE_PRIVATE).edit().remove("hfToken")
-                    .putInt("gateStep", GateLogic.stepCode(GateStep.TOKEN)).putBoolean("awaitingToken", false).commit()
+                    .putInt("gateStep", GateLogic.stepCode(GateState(step = GateStep.TOKEN)))
+                    .putBoolean("awaitingToken", false).commit()
                 log("Token refused (401/403); license acceptance retained. Returning to token step.")
                 finishRun("failed", "Hugging Face refused that token (401/403). Open the app to create another token.", TestState.read(ctx).pct, alert = true)
                 return

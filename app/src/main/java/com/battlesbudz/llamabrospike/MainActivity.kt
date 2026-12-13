@@ -678,7 +678,7 @@ class MainActivity : ComponentActivity() {
         if (!ensurePerms()) { log("Grant microphone permission, then tap again."); return }
         scope.launch {
             runCatching {
-                val r = TestRunner.asrCheck(this@MainActivity, ::log) { detail ->
+                val r = TestRunner.asrCheck(this@MainActivity, ::log) { detail, _ ->
                     runOnUiThread { bigStatus.text = detail }
                 }
                 ResultExport.saveAsr(this@MainActivity, r); ResultExport.autosave(this@MainActivity)
