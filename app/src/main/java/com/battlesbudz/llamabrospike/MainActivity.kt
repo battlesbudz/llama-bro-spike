@@ -83,9 +83,9 @@ class MainActivity : ComponentActivity() {
             views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
 
-        root.addView(TextView(this).apply { text = "Llama Bro Spike v10"; textSize = 26f; setTextColor(Color.WHITE) })
+        root.addView(TextView(this).apply { text = "Llama Bro Spike v11"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v10 · Known-good control model first, then Qwen3.5, plain llama.cpp config. The test runs in the background — you can leave the app; the notification shows progress. Come back when it asks you to read one sentence. Send result shares a JSON file, even mid-run."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v11 · Known-good control model first, then Qwen3.5, plain llama.cpp config. The test runs in the background — you can leave the app; the notification shows progress. Come back when it asks you to read one sentence. Send result saves a JSON file to Downloads, even mid-run — attach it in chat like Faraday diagnostics."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -168,7 +168,7 @@ class MainActivity : ComponentActivity() {
         secondary.addView(title("2. Diagnostics (kill criteria)"))
         secondary.addView(note(Diagnostics.KILL_CRITERIA.joinToString("\n") { "• $it" }))
         secondary.addView(btn("Run brain diagnostics (backends, decode, TTFT, tools)") { runDiag() })
-        secondary.addView(btn("Export diagnostics JSON (share)") { exportJson() })
+        secondary.addView(btn("Export diagnostics JSON (save to Downloads)") { exportJson() })
 
         // ---- Chat + tools ----
         secondary.addView(title("3. Chat + typed tools (approval demo)"))
@@ -592,22 +592,38 @@ class MainActivity : ComponentActivity() {
     private fun buildExport(): JSONObject = ResultExport.build(this)
 
     private fun exportJson() {
-        // v9/v10 (Battles directive): share a JSON FILE like Faraday
-        // diagnostics, never long copy-paste text. Always exports whatever
-        // exists right now — mid-run, frozen stage, partials included.
+        // v11 (Battles directive): save the JSON file to Downloads via
+        // MediaStore, exactly like Faraday diagnostics — NO share sheet
+        // (chat is not a share target). Reads the persisted saved result
+        // (lastDiagJson/lastAsrJson/last-result.json from the previous run),
+        // so a finished run exports without re-running the test.
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val dir = File(cacheDir, "exports").apply { mkdirs() }
-        val file = File(dir, "llama-bro-spike-v10-result-$stamp.json")
-        file.writeText(buildExport().toString(2))
-        val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "application/json"
-            putExtra(Intent.EXTRA_SUBJECT, "Llama Bro Spike v10 result")
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val name = "llama-bro-spike-v11-result-$stamp.json"
+        val json = buildExport().toString(2)
+        runCatching {
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/json")
+                put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
+                put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("MediaStore insert returned null")
+            resolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                ?: error("openOutputStream returned null")
+            values.clear(); values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            name
+        }.onSuccess {
+            bigStatus.text = "Saved to Downloads: $it\nAttach that file in chat (same as Faraday diagnostics)."
+            log("Result saved to Downloads: $it (${json.length} bytes). Attach it in chat.")
+            Toast.makeText(this, "Saved to Downloads: $it", Toast.LENGTH_LONG).show()
+        }.onFailure {
+            bigStatus.text = "Save to Downloads FAILED: ${it.message}"
+            log("Save to Downloads FAILED: ${it.javaClass.simpleName}: ${it.message}")
+            Toast.makeText(this, "Save FAILED: ${it.message}", Toast.LENGTH_LONG).show()
         }
-        log("Result file ready: ${file.name} (${file.length()} bytes)")
-        startActivity(Intent.createChooser(send, "Send result file"))
     }
 
     private fun loadChat() {

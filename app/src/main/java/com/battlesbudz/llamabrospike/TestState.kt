@@ -138,7 +138,7 @@ object ResultExport {
         val asr = prefs.getString("lastAsrJson", null)
             ?.let { runCatching { JSONObject(it) }.getOrNull() }
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v10 one-button")
+        root.put("spike", "llama-bro-spike v11 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", diag ?: JSONObject().put("status", "not run"))
