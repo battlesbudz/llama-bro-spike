@@ -616,7 +616,7 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             Breadcrumbs.setState(this@MainActivity, "running", "diagnostics:start")
             log("Running diagnostics on ${selectedBrain.label} in probe processes (a backend crash is contained and recorded). A few minutes is normal.")
-            runCatching { Diagnostics.runBrainChecks(this@MainActivity, selectedBrain) { log(it) } }
+            runCatching { Diagnostics.runBrainChecks(this@MainActivity, selectedBrain, log = { log(it) }) }
                 .onSuccess { lastDiag = it; Breadcrumbs.setState(this@MainActivity, "done", "diagnostics:done"); log("Diagnostics done. Export the JSON and send it back.") }
                 .onFailure { Breadcrumbs.setState(this@MainActivity, "done", "diagnostics:failed"); log("Diagnostics FAILED: ${it.javaClass.simpleName}: ${it.message}") }
             refreshStatus()
