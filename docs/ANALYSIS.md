@@ -345,3 +345,57 @@ criteria (decode >=15 tok/s, TTFT <=2 s) fail. MemAvailable at start
   through ensureModel (no download retry) and the ears stage (not recorded
   as an ASR failure); download progress callbacks abort on cancel. Partial
   results remain sendable after stopping.
+
+# Spike v9: root-cause matrix — Battles ran plain llama.cpp 4B fine
+
+## Question (Battles, 2026-12-12 23:53 EST)
+
+He has run llama.cpp GGUF 4B models on this Fold 6 successfully. Our
+SDK-wrapped version: CPU TTFT ~22 s / decode glacial, GPU crash at first
+sanity generation, NPU crash at estimate. Something in OUR configuration
+differs from plain llama.cpp.
+
+## Evidence
+
+- SDK is llamabro 2.4.0-alpha (llama.cpp b13151). GPU backend is
+  llamabro-opencl (Adreno OpenCL, not Vulkan); NPU is llamabro-hexagon
+  (HTP, v75 lib ships). Upstream tested hardware is only OnePlus 13
+  (Snapdragon 8 Elite, Hexagon v79, Adreno 830); Hexagon v75 / Adreno 750
+  ship untested.
+- Qwen3.5 is hybrid Gated DeltaNet (3 of 4 layers recurrent) + full
+  attention, arch `qwen35`, vocab 248,320 — not a conventional transformer
+  like the Qwen2.5/Llama/Gemma GGUFs plain llama.cpp runs commonly.
+  Upstream llama.cpp nevertheless has GDN kernels on CPU, OpenCL
+  (tested on Adreno 750 with Qwen3.5-4B Q4_0, ~9 tok/s generation) and
+  Hexagon; Qwen3.5-2B Q4_0 CPU measured 205 tok/s prefill / 30.7 tok/s
+  decode on Snapdragon 8 Gen 3 with 6 threads. So ~0.2 tok/s CPU is
+  anomalous, not architecture destiny.
+- Our v6-v8 config deviated from plain llama.cpp: `kvCacheType=Q4_0`
+  (quantized KV forces Flash Attention on, bypassing llama.cpp's
+  backend-support probe — prime suspect for GPU crash / CPU pathology on
+  untested chips), batch/microBatch 256 (SDK default 512), threads unset.
+  Thinking is off by template default; sanity prompts are tiny, no tools.
+- Hexagon v75 has a documented Qwen3.5 host-buffer correctness bug
+  upstream (GGML_HEXAGON_HOSTBUF=0 fixes garbage output); estimate crash
+  may be SDK fit logic, not HTP kernels. Not exposed by SDK config.
+
+## v9 decisive matrix
+
+Run test now: (1) known-good control Qwen2.5-3B-Instruct Q4_K_M
+(bartowski, 1,929,903,264 B, sha256 9c9f56a3…f94) — conventional arch,
+same quant family; (2) Qwen3.5-4B Q4_K_M. Both under plain-llama.cpp
+config: threads=6, batch/microBatch=512, KV F16 by omission (no
+kvCacheType), context UpTo(4096), speculative off, DevicePolicy.Only.
+CPU always probed; 32-token decode measured on every backend; full
+timings (prompt/predicted tokens, prompt/predicted rates, cached) in
+export; native log at Debug.
+Interpretation: control fast + Qwen3.5 slow/crash = arch/backend issue;
+both slow/crash = harness/SDK/device issue; Qwen3.5 fixed by config =
+kv-Q4_0/FA was the poison.
+
+## Result export is a file (Battles directive)
+
+Send result writes `llama-bro-spike-v9-result-<yyyyMMdd-HHmmss>.json`
+to cache/exports and shares it via FileProvider + Android share sheet
+(application/json, grant-read). No copy-paste text. Works mid-run /
+partial, same as v7/v8.

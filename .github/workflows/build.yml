@@ -20,17 +20,17 @@ jobs:
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Rename unique
-        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v8-debug.apk && ls -lh llamabro-spike-v8-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v9-debug.apk && ls -lh llamabro-spike-v9-debug.apk
       - name: Verify APK signing certificate
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           test -x "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs llamabro-spike-v8-debug.apk
+          "$APKSIGNER" verify --print-certs llamabro-spike-v9-debug.apk
       - uses: actions/upload-artifact@v4
-        with: { name: llamabro-spike-v8, path: llamabro-spike-v8-debug.apk }
+        with: { name: llamabro-spike-v9, path: llamabro-spike-v9-debug.apk }
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release delete spike-v8 --yes --cleanup-tag || true
-          gh release create spike-v8 llamabro-spike-v8-debug.apk --title "Llama Bro Spike v8" --notes "v8: ladder reordered GPU -> NPU -> CPU-last (CPU only if both fail; v7 CPU sanity PASS but TTFT ~22s, decode glacial, kill criteria fail). No context retry or sanity re-run once sanity has run; sanity evidence survives later stage timeouts via probe partial. Sanity stage limit 180s -> 90s. Watchdogs, partial export, foreground probe, 4B-first with 2B fallback kept. Stop test button halts immediately (kills probe, partials sendable). Pinned signing; installs over v7."
+          gh release delete spike-v9 --yes --cleanup-tag || true
+          gh release create spike-v9 llamabro-spike-v9-debug.apk --title "Llama Bro Spike v9" --notes "v9: decisive matrix. Known-good control Qwen2.5-3B Q4_K_M first, then Qwen3.5-4B, both plain-llama.cpp config (threads 6, batch/microBatch 512, KV F16 by omission; v6-v8 kv Q4_0 forced Flash Attention on). Decode measured on every backend; full timings (prompt/predicted tokens + rates) exported; native log Debug. Send result shares a JSON file via FileProvider (llama-bro-spike-v9-result-<timestamp>.json), never copy-paste text. Watchdogs, stop button, partial export, pinned signing; installs over v8."

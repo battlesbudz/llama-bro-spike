@@ -26,6 +26,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
+import java.util.Date
+import java.text.SimpleDateFormat
 
 class MainActivity : ComponentActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -83,7 +86,7 @@ class MainActivity : ComponentActivity() {
 
         root.addView(TextView(this).apply { text = "Llama Bro Spike v8"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v8 · GPU first, then NPU, CPU last only if both fail. Stop test halts immediately; Send result always works, even mid-run. Tap Run test; leave the app open on screen."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v9 · Known-good control model first, then Qwen3.5, plain llama.cpp config. Stop test halts immediately; Send result shares a JSON file, even mid-run. Tap Run test; leave the app open on screen."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -560,27 +563,31 @@ class MainActivity : ComponentActivity() {
                     renderGate(msg)
                     return@launch
                 }
+                // v9 decisive matrix: known-good conventional-arch control
+                // (Qwen2.5-3B Q4_K_M) first, then Qwen3.5-4B, both under
+                // plain-llama.cpp config (threads 6, batch 512, KV F16 by
+                // omission; v6-v8 kv Q4_0 forced Flash Attention on).
+                // Control fast + Qwen3.5 slow/crash = arch/backend issue.
+                // Both slow/crash = harness/SDK/device issue.
+                Breadcrumbs.mark(this@MainActivity, "download:control")
+                ensureModel(Models.CONTROL, 0, 30, "the known-good control brain (Qwen2.5-3B)")
                 Breadcrumbs.mark(this@MainActivity, "download:qwen")
-                ensureModel(Models.QWEN, 0, 55, "the Qwen 4B brain")
+                ensureModel(Models.QWEN, 30, 55, "the Qwen 4B brain")
                 Breadcrumbs.mark(this@MainActivity, "download:embedder")
                 ensureModel(Models.EMBED, 55, 58, "the memory helper")
                 Breadcrumbs.mark(this@MainActivity, "download:ears")
                 downloadEarsSuspend(58, 63)
-                setProgress(63, "Testing the brain on this phone's chips… a few minutes, just leave it")
+                setProgress(63, "Testing the control brain first… leave it open")
                 Breadcrumbs.mark(this@MainActivity, "brain-diagnostics")
-                val diag4b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN, { line ->
-                    log(line); setProgress(63 + 27 * diagStep(line) / 10, "Testing the 4B brain… $line")
-                }) { partial -> lastDiag = partial; autosavePartial() }
-                lastDiag = if (diag4b.has("chosenBackend")) diag4b else {
-                    log("4B still could not load/pass with foreground probe and fixed budget; downsizing to 2B fallback with evidence recorded.")
-                    Breadcrumbs.mark(this@MainActivity, "download:qwen2b-fallback")
-                    ensureModel(Models.QWEN2B, 85, 88, "the Qwen 2B fallback brain")
-                    val diag2b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN2B, { line -> log(line) }) { partial ->
-                        lastDiag = JSONObject().put("primary4B", diag4b).put("fallback2BPartial", partial); autosavePartial()
-                    }
-                    JSONObject().put("primary4B", diag4b).put("fallback2B", diag2b)
-                        .put("verdict", "4B: " + diag4b.optString("verdict") + " | 2B fallback: " + diag2b.optString("verdict"))
+                val diagControl = Diagnostics.runBrainChecks(this@MainActivity, Models.CONTROL, { line ->
+                    log(line); setProgress(63 + 12 * diagStep(line) / 10, "Testing control brain… $line")
+                }) { partial -> lastDiag = JSONObject().put("controlQwen25_3B", partial); autosavePartial() }
+                setProgress(76, "Now Qwen3.5-4B, same config…")
+                val diag4b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN, { line -> log(line) }) { partial ->
+                    lastDiag = JSONObject().put("controlQwen25_3B", diagControl).put("qwen35_4BPartial", partial); autosavePartial()
                 }
+                lastDiag = JSONObject().put("controlQwen25_3B", diagControl).put("qwen35_4B", diag4b)
+                    .put("verdict", "control Qwen2.5-3B: " + diagControl.optString("verdict") + " | Qwen3.5-4B: " + diag4b.optString("verdict"))
                 autosavePartial()
                 setProgress(90, "Ears next — get ready to read one sentence aloud")
                 Breadcrumbs.mark(this@MainActivity, "ears-asr")
@@ -658,7 +665,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildExport(): JSONObject {
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v8 one-button")
+        root.put("spike", "llama-bro-spike v9 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))
@@ -693,15 +700,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun exportJson() {
-        // v7: always export whatever exists right now — mid-run, frozen
-        // stage, partial probe files, breadcrumbs, native log, UI log tail.
-        val text = buildExport().toString(2)
+        // v9 (Battles directive): share a JSON FILE like Faraday
+        // diagnostics, never long copy-paste text. Always exports whatever
+        // exists right now — mid-run, frozen stage, partials included.
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val dir = File(cacheDir, "exports").apply { mkdirs() }
+        val file = File(dir, "llama-bro-spike-v9-result-$stamp.json")
+        file.writeText(buildExport().toString(2))
+        val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
         val send = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Llama Bro Spike result")
-            putExtra(Intent.EXTRA_TEXT, text)
+            type = "application/json"
+            putExtra(Intent.EXTRA_SUBJECT, "Llama Bro Spike v9 result")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(send, "Send result"))
+        log("Result file ready: ${file.name} (${file.length()} bytes)")
+        startActivity(Intent.createChooser(send, "Send result file"))
     }
 
     private fun loadChat() {

@@ -86,7 +86,13 @@ object Models {
     val EMBED = Spec("embed", "bge-small-en-v1.5 q8_0 (memory embeddings)", "bge-small-en-v1.5-q8_0.gguf",
         "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf", "37 MB",
         36806944L, "ec38e8da142596baa913124ae50550de284b6916bf59577ef2f0cb9660c2f514")
-    val ALL = listOf(QWEN2B, QWEN, GEMMA, EMBED)
+    // v9 known-good control: conventional transformer arch (no Gated
+    // DeltaNet/SSM recurrence), same Q4_K_M quant family, 3B class.
+    // Separates model-arch failure from harness/config failure.
+    val CONTROL = Spec("control25", "Qwen2.5-3B-Instruct Q4_K_M (known-good control)", "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+        "https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf", "1.93 GB",
+        1929903264L, "9c9f56a391a3abbd5b89d0245bf6106081bcc3173119d4229235dd9d23253f94")
+    val ALL = listOf(QWEN2B, QWEN, GEMMA, EMBED, CONTROL)
     fun file(ctx: Context, spec: Spec) = File(Store.modelsDir(ctx), spec.fileName)
     private fun verifiedKey(spec: Spec, field: String) = "verified_${spec.id}_$field"
     fun cacheVerified(ctx: Context, spec: Spec, f: File = file(ctx, spec)): Boolean {

@@ -79,12 +79,7 @@ object Diagnostics {
         // both fail, so the GPU/NPU verdict arrives fast.
         for (kindName in LadderLogic.ORDER) {
             val kind = DeviceKind.valueOf(kindName)
-            if (kind == DeviceKind.Cpu && !LadderLogic.cpuNeeded(passingKinds.map { it.name }.toSet())) {
-                out.put("cpuSkipped", "GPU/NPU sanity passed; CPU not probed (v7 CPU verdict: correct but ~100x too slow)")
-                log("CPU skipped: a GPU/NPU backend passed sanity.")
-                onPartial(out)
-                continue
-            }
+            // v9: CPU always probed — it is the decisive measurement.
             Breadcrumbs.mark(ctx, "backend:$kind:launch-probe")
             log("== Backend $kind (pinned, no fallback, probe process) ==")
             val (entry, contextTokens) = runBackendWithLadder(ctx, spec, kind, log)
@@ -231,12 +226,16 @@ object Diagnostics {
                 val ok = r.text.contains(expect, ignoreCase = true); if (ok) passed++
                 checks.put(JSONObject().put("prompt", prompt).put("expect", expect).put("got", r.text.trim().take(200))
                     .put("pass", ok).put("tokPerSec", r.timings?.predictedPerSecond ?: JSONObject.NULL)
+                    .put("promptTokens", r.timings?.promptTokens ?: JSONObject.NULL)
+                    .put("promptPerSecond", r.timings?.promptPerSecond ?: JSONObject.NULL)
+                    .put("predictedTokens", r.timings?.predictedTokens ?: JSONObject.NULL)
+                    .put("cachedTokens", r.timings?.cachedTokens ?: JSONObject.NULL)
                     .put("finishReason", r.finishReason).put("wallMs", r.totalMs).put("ttftMs", r.ttftMs))
                 log("  sanity [$expect] ${if (ok) "PASS" else "FAIL"}: ${r.text.trim().take(80)}")
             }
             entry.put("sanityChecks", checks).put("sanityPassed", passed == SANITY.size).put("sanity", if (passed == SANITY.size) "PASS" else "FAIL ($passed/${SANITY.size}) — wrong output on this backend")
             savePartial(ctx, kind, entry)
-            if (kind == DeviceKind.Cpu) {
+            run {
                 Breadcrumbs.mark(ctx, "backend:$kind:cpu-decode")
                 // v7 cap: 64 tokens (was 400). v6 sanity runs took ~60 s per
                 // 32 tokens on CPU, so 400 tokens could not finish; the
@@ -244,12 +243,15 @@ object Diagnostics {
                 // stop. Progress is logged so a slow decode is visible.
                 val chat = m.conversation { defaults { sampling { temperature = 0f }; reasoning { enableThinking = false } } }
                 var chars = 0; var lastLog = System.currentTimeMillis(); val d0 = lastLog
-                val r = Engine.streamSend(chat, "Write a detailed story about a lighthouse keeper and a storm.", maxTokens = 64, temperature = 0f) { delta ->
+                val r = Engine.streamSend(chat, "Write a detailed story about a lighthouse keeper and a storm.", maxTokens = 32, temperature = 0f) { delta ->
                     chars += delta.length
                     val now = System.currentTimeMillis()
                     if (now - lastLog >= 10_000) { lastLog = now; log("  cpu-decode progress: $chars chars in ${now - d0} ms") }
                 }
-                entry.put("cpuDecodeTokPerSec", r.timings?.predictedPerSecond ?: -1.0)
+                entry.put("decodeTokPerSec", r.timings?.predictedPerSecond ?: -1.0)
+                    .put("decodePromptTokens", r.timings?.promptTokens ?: JSONObject.NULL)
+                    .put("decodePromptPerSecond", r.timings?.promptPerSecond ?: JSONObject.NULL)
+                    .put("cpuDecodeTokPerSec", r.timings?.predictedPerSecond ?: -1.0)
                     .put("cpuDecodeTokens", r.timings?.predictedTokens ?: JSONObject.NULL)
                     .put("cpuDecodeWallMs", r.totalMs).put("cpuDecodeFinishReason", r.finishReason)
                     .put("cpuDecodeTextSample", r.text.trim().take(200))
@@ -317,10 +319,10 @@ object Diagnostics {
             checkpointsPerSlot = 0
             memoryReserveMib = 128
             memoryCheck = com.suhel.llamabro.MemoryCheck.Warn
-            batchSize = 256
-            microBatchSize = 256
+            batchSize = 512
+            microBatchSize = 512
             parallelSlots = 1
-            kvCacheType = com.suhel.llamabro.KvCacheType.Q4_0
+            threads = 6
             speculative = com.suhel.llamabro.Speculative.Off
         } }
         fit.onSuccess { estimate ->
@@ -338,10 +340,10 @@ object Diagnostics {
             checkpointsPerSlot = 0
             memoryReserveMib = 128
             memoryCheck = com.suhel.llamabro.MemoryCheck.Warn
-            batchSize = 256
-            microBatchSize = 256
+            batchSize = 512
+            microBatchSize = 512
             parallelSlots = 1
-            kvCacheType = com.suhel.llamabro.KvCacheType.Q4_0
+            threads = 6
             speculative = com.suhel.llamabro.Speculative.Off
         } }
         budget.onSuccess {
@@ -456,7 +458,10 @@ object Diagnostics {
             if (partial != null) {
                 if (partial.has("sanityChecks")) entry.put("sanityChecks", partial.get("sanityChecks"))
                 entry.put("sanityPassed", partial.optBoolean("sanityPassed") || partial.optString("sanity") == "PASS")
-                if (partial.has("cpuDecodeTokPerSec")) entry.put("cpuDecodeTokPerSec", partial.get("cpuDecodeTokPerSec"))
+                if (partial.has("cpuDecodeTokPerSec")) entry.put("decodeTokPerSec", r.timings?.predictedPerSecond ?: -1.0)
+                    .put("decodePromptTokens", r.timings?.promptTokens ?: JSONObject.NULL)
+                    .put("decodePromptPerSecond", r.timings?.promptPerSecond ?: JSONObject.NULL)
+                    .put("cpuDecodeTokPerSec", partial.get("cpuDecodeTokPerSec"))
             }
             return entry
         }

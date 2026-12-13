@@ -36,7 +36,7 @@ object Engine {
     fun llama(ctx: Context): LlamaBro = llama ?: LlamaBro.create(
         ctx.applicationContext,
         LlamaBroConfig {
-            logLevel = LogLevel.Info
+            logLevel = LogLevel.Debug
             logger = Logger { level, message -> NativeLog.append(ctx.applicationContext, level, message) }
         },
     ).also { llama = it }
@@ -52,10 +52,14 @@ object Engine {
             checkpointsPerSlot = 0
             memoryReserveMib = 128
             memoryCheck = MemoryCheck.Warn
-            batchSize = 256
-            microBatchSize = 256
+            // v9 plain-llama.cpp config: SDK defaults batch/microBatch 512,
+            // KV F16 by omission. v6-v8 set kvCacheType=Q4_0, which forces
+            // Flash Attention on (quantized KV requires it), bypassing
+            // llama.cpp's backend-support probe on untested v75/Adreno 750.
+            batchSize = 512
+            microBatchSize = 512
             parallelSlots = 1
-            kvCacheType = KvCacheType.Q4_0
+            threads = 6
             speculative = Speculative.Off
         }
         model = m; modelLabel = spec.label
