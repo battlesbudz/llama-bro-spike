@@ -41,16 +41,21 @@ object Engine {
         },
     ).also { llama = it }
 
-    suspend fun loadBrain(ctx: Context, spec: Models.Spec, kind: DeviceKind): Model {
+    suspend fun loadBrain(ctx: Context, spec: Models.Spec, kind: DeviceKind, contextTokens: Int = 4096): Model {
         closeBrain()
         val f = Models.file(ctx, spec)
         check(f.exists()) { "${spec.label} not downloaded yet" }
         val m = llama(ctx).loadModel(ModelSource.file(f.absolutePath)) {
             devicePolicy = DevicePolicy.Only(kind)
-            contextSize = ContextSize.UpTo(8192)
+            contextSize = ContextSize.UpTo(contextTokens)
             ramCacheMib = 0
             checkpointsPerSlot = 0
-            kvCacheType = KvCacheType.Q8_0
+            memoryReserveMib = 128
+            memoryCheck = MemoryCheck.Warn
+            batchSize = 256
+            microBatchSize = 256
+            parallelSlots = 1
+            kvCacheType = KvCacheType.Q4_0
             speculative = Speculative.Off
         }
         model = m; modelLabel = spec.label
@@ -147,6 +152,7 @@ object Engine {
             task = ModelTask.Embedding(Pooling.Mean)
             devicePolicy = DevicePolicy.Only(DeviceKind.Cpu)
             contextSize = ContextSize.Fixed(512)
+            memoryReserveMib = 128
         }
         try {
             var done = 0
@@ -173,6 +179,7 @@ object Engine {
             task = ModelTask.Embedding(Pooling.Mean)
             devicePolicy = DevicePolicy.Only(DeviceKind.Cpu)
             contextSize = ContextSize.Fixed(512)
+            memoryReserveMib = 128
         }
         try {
             val q = embedder.embed(query)

@@ -181,3 +181,59 @@ embedder CPU control also crashes, the result points toward an engine or file
 system level failure rather than Qwen architecture alone. The measurements
 still describe this phone, these exact model files, and this SDK build; they do
 not establish GGUF as a format-wide failure.
+
+# Spike v6: make the brain fit the 12 GB Fold 6
+
+## v5 device evidence (2026-12-12)
+
+Qwen3.5-4B Q4_K_M file verified good (exact size + SHA-256 match), embedder
+CPU control PASS, ears WER 0.167. All brain probes died at load. estimateFit
+fits=false on every backend: bytesAtMinimum 3.92 GB (CPU) / 3.98 GB (GPU) /
+4.17 GB (NPU) against memoryBudgetBytes 1.50 / 2.38 / 2.31 GB, with
+MemAvailable 2.73 / 3.96 / 4.08 GB. Conclusion: memory, not corruption or
+architecture.
+
+## Budget formula (SDK bytecode, llamabro 2.4.0-alpha)
+
+budgetMib = max(1, (available - lowMemThreshold - sideFileBytes)/MiB
+- ramCacheMib - memoryReserveMib). ModelConfig defaults: ramCacheMib 1024,
+memoryReserveMib 512, checkpointsPerSlot 8, batch/microBatch 512,
+kvCacheType F16, memoryCheck Warn. v5 zeroed ram cache and checkpoints but
+never lowered memoryReserveMib, so 512 MiB was deducted from every budget.
+There is no mmap field in ModelConfig; mmap cannot be toggled through this
+SDK. memoryCheck Warn (default) lets an over-budget load proceed with a
+warning; Refuse would block it. v6 keeps Warn explicitly — honest, not a
+guard bypass by lying about memory.
+
+## Options considered (exact HF file sizes)
+
+- Qwen3.5-4B Q3_K_M: 2,293,388,448 B file; estimated minimum still ~3.4 GB,
+  above every v5 budget. Rejected.
+- Qwen3.5-4B UD-Q2_K_XL: 1,940,825,248 B; fits closer but 2-bit-class quality
+  risk on tool selection. Held as fallback.
+- Gemma 3n E2B Q4_K_M: 3,026,881,888 B file — larger than the 4B Q4_K_M.
+  Comparison arm only, if already installed.
+- Qwen3.5-2B Q4_K_M: 1,280,835,840 B, SHA-256
+  aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223.
+  Chosen as primary. Quality is not assumed: the same sanity, decode, TTFT,
+  and tool mini-eval kill criteria measure it; a tool-accuracy fail is a
+  measured result.
+
+## v6 changes
+
+- Primary brain Qwen3.5-2B Q4_K_M (downloaded/verified by Run test, ~1.28 GB);
+  4B spec retained as secondary arm, installed file/cache preserved.
+- Memory config on every brain load and fit/budget estimate:
+  ContextSize.UpTo ladder 4096, retry once at 2048 per backend on crash or
+  load failure (both attempts recorded), ramCacheMib 0, checkpointsPerSlot 0,
+  kvCacheType Q4_0, memoryReserveMib 128 (was default 512),
+  memoryCheck Warn explicit, batch/microBatch 256, parallelSlots 1,
+  speculative off, DevicePolicy.Only unchanged.
+- android:largeHeap=true; probe process raises thread priority to foreground.
+- MemAvailable recorded at test start; log and JSON note plainly that
+  Faraday/other resident apps reduce MemAvailable and closing them before
+  Run test gives the brain more RAM (user choice, not required).
+- Kill criteria unchanged (decode >=15 tok/s, TTFT <=2 s @2k, tool accuracy
+  vs Faraday, ears, battery); phase-0 line now names the 2B-class primary.
+- versionCode 6, pinned signing key unchanged: installs over v5, models and
+  token preserved.

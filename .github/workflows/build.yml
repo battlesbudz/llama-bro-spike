@@ -20,17 +20,17 @@ jobs:
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Rename unique
-        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v5-debug.apk && ls -lh llamabro-spike-v5-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v6-debug.apk && ls -lh llamabro-spike-v6-debug.apk
       - name: Verify APK signing certificate
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           test -x "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs llamabro-spike-v5-debug.apk
+          "$APKSIGNER" verify --print-certs llamabro-spike-v6-debug.apk
       - uses: actions/upload-artifact@v4
-        with: { name: llamabro-spike-v5, path: llamabro-spike-v5-debug.apk }
+        with: { name: llamabro-spike-v6, path: llamabro-spike-v6-debug.apk }
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release delete spike-v5 --yes --cleanup-tag || true
-          gh release create spike-v5 llamabro-spike-v5-debug.apk --title "Llama Bro Spike v5" --notes "v5 diagnoses the Fold 6 Qwen load crashes with exact model size/SHA-256 verification, memory-aware UpTo context, zero RAM cache/checkpoints, Info native log capture, pre-load memory/fit evidence, CPU→GPU→NPU probes, and an installed-only Gemma comparison. Keeps the v4 signing key so v4 updates in place and preserves models/token."
+          gh release delete spike-v6 --yes --cleanup-tag || true
+          gh release create spike-v6 llamabro-spike-v6-debug.apk --title "Llama Bro Spike v6" --notes "v6 uses Qwen3.5-2B Q4_K_M as the primary brain, with a 4096→2048 context memory ladder, Q4_0 KV cache, 128 MiB memory reserve, batch 256, zero RAM cache/checkpoints, and largeHeap. Keeps the pinned signing key so v6 installs over v5 and preserves app data/models/token."

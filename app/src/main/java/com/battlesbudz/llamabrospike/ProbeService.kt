@@ -26,12 +26,14 @@ class ProbeService : Service() {
             val specId = data.readString() ?: return false
             val resultName = data.readString() ?: return false
             val logName = data.readString() ?: return false
-            CoroutineScope(Dispatchers.Default).launch { runProbe(phase, backend, specId, resultName, logName) }
+            val contextTokens = if (data.dataAvail() >= 4) data.readInt() else 4096
+            CoroutineScope(Dispatchers.Default).launch { runProbe(phase, backend, specId, resultName, logName, contextTokens) }
             return true
         }
     }
 
-    private suspend fun runProbe(phase: String, backendName: String, specId: String, resultName: String, logName: String) {
+    private suspend fun runProbe(phase: String, backendName: String, specId: String, resultName: String, logName: String, contextTokens: Int) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND) }
         val resultFile = File(filesDir, resultName)
         val logFile = File(filesDir, logName)
         val backend = runCatching { DeviceKind.valueOf(backendName) }.getOrNull()
@@ -49,8 +51,8 @@ class ProbeService : Service() {
                 val spec = Models.ALL.first { it.id == specId }
                 val kind = backend ?: throw IllegalArgumentException("Unknown backend $backendName")
                 when (phase) {
-                    "backend" -> Diagnostics.probeBackend(this, spec, kind, log)
-                    "deep" -> Diagnostics.probeDeep(this, spec, kind, log)
+                    "backend" -> Diagnostics.probeBackend(this, spec, kind, log, contextTokens)
+                    "deep" -> Diagnostics.probeDeep(this, spec, kind, log, contextTokens)
                     "control-embedder" -> Diagnostics.probeEmbedder(this, log)
                     else -> throw IllegalArgumentException("Unknown phase $phase")
                 }

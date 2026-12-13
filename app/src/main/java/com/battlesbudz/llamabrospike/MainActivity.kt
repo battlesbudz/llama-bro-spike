@@ -32,7 +32,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var logView: TextView
     private lateinit var statusView: TextView
     private var chat: Conversation? = null
-    private var selectedBrain = Models.QWEN
+    private var selectedBrain = Models.QWEN2B
     private var selectedBackend = DeviceKind.Npu
     private var lastDiag: JSONObject? = null
     private var asrResult: JSONObject? = null
@@ -79,9 +79,9 @@ class MainActivity : ComponentActivity() {
             views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
 
-        root.addView(TextView(this).apply { text = "Llama Bro Spike v5"; textSize = 26f; setTextColor(Color.WHITE) })
+        root.addView(TextView(this).apply { text = "Llama Bro Spike v6"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v5 · Tap Run test. First run downloads about 2.8 GB; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v6 · Qwen 2B primary. Tap Run test. First run downloads about 1.4 GB; after that it is quick."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -142,10 +142,11 @@ class MainActivity : ComponentActivity() {
         for (spec in Models.ALL) {
             secondary.addView(btn("Download ${spec.label} (${spec.approxGb})") { downloadModel(spec) })
         }
-        val brainRow = row(
-            btn("Brain: Qwen (primary)") { selectedBrain = Models.QWEN; log("Brain = Qwen3.5-4B") },
-            btn("Brain: Gemma E2B") { selectedBrain = Models.GEMMA; log("Brain = Gemma 3n E2B") },
-        ); secondary.addView(brainRow)
+        secondary.addView(row(
+            btn("Qwen 2B primary") { selectedBrain = Models.QWEN2B; log("Brain = Qwen3.5-2B primary") },
+            btn("Qwen 4B") { selectedBrain = Models.QWEN; log("Brain = Qwen3.5-4B secondary arm") },
+            btn("Gemma E2B") { selectedBrain = Models.GEMMA; log("Brain = Gemma 3n E2B") },
+        ))
         val backendRow = row(
             btn("Backend: NPU") { selectedBackend = DeviceKind.Npu; log("Backend pinned NPU") },
             btn("Backend: GPU") { selectedBackend = DeviceKind.Gpu; log("Backend pinned GPU") },
@@ -235,7 +236,7 @@ class MainActivity : ComponentActivity() {
             val tail = Breadcrumbs.tail(this).joinToString("\n")
             log("Breadcrumbs:\n$tail")
             log("Native log tail:\n${NativeLog.tail(this).joinToString("\n")}")
-            bigStatus.text = "Last run died at: $stage. Tap Run test — v5 contains backend crashes and continues automatically."
+            bigStatus.text = "Last run died at: $stage. Tap Run test — v6 contains backend crashes and continues automatically."
             getSharedPreferences("spike", MODE_PRIVATE).edit().putString("lastCrashStage", stage)
                 .putString("lastCrashBreadcrumbs", tail).commit()
             Breadcrumbs.setState(this, "crashed-reported", stage)
@@ -266,7 +267,8 @@ class MainActivity : ComponentActivity() {
     private fun refreshStatus() {
         val p = getSharedPreferences("spike", MODE_PRIVATE)
         statusView.text = buildString {
-            append("Qwen: ${if (Models.installed(this@MainActivity, Models.QWEN)) "installed" else "not downloaded"} · ")
+            append("Qwen 2B: ${if (Models.installed(this@MainActivity, Models.QWEN2B)) "installed" else "not downloaded"} · ")
+            append("Qwen 4B: ${if (Models.installed(this@MainActivity, Models.QWEN)) "installed" else "not downloaded"} · ")
             append("Gemma: ${if (Models.installed(this@MainActivity, Models.GEMMA)) "installed" else "not downloaded"} · ")
             append("Embedder: ${if (Models.installed(this@MainActivity, Models.EMBED)) "installed" else "not downloaded"}\n")
             append("Ears: ${if (Ears.installed(this@MainActivity)) "installed" else "not installed"} · ")
@@ -534,6 +536,8 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             try {
                 Breadcrumbs.setState(this@MainActivity, "running", "test:start")
+                val memAvailable = runCatching { File("/proc/meminfo").readLines().firstOrNull { it.startsWith("MemAvailable:") }?.trim() }.getOrNull() ?: "unavailable"
+                log("Run test start: MemAvailable=$memAvailable. Faraday/other resident apps reduce MemAvailable; closing them before Run test gives the brain more RAM (user choice).")
                 if (!Ears.installed(this@MainActivity) && savedToken() == null) {
                     Breadcrumbs.setState(this@MainActivity, "done", "test:prerequisites-missing")
                     testRunning = false
@@ -545,15 +549,15 @@ class MainActivity : ComponentActivity() {
                     renderGate(msg)
                     return@launch
                 }
-                Breadcrumbs.mark(this@MainActivity, "download:qwen")
-                ensureModel(Models.QWEN, 0, 55, "the brain")
+                Breadcrumbs.mark(this@MainActivity, "download:qwen2b")
+                ensureModel(Models.QWEN2B, 0, 55, "the Qwen 2B brain")
                 Breadcrumbs.mark(this@MainActivity, "download:embedder")
                 ensureModel(Models.EMBED, 55, 58, "the memory helper")
                 Breadcrumbs.mark(this@MainActivity, "download:ears")
                 downloadEarsSuspend(58, 63)
                 setProgress(63, "Testing the brain on this phone's chips… a few minutes, just leave it")
                 Breadcrumbs.mark(this@MainActivity, "brain-diagnostics")
-                lastDiag = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN) { line ->
+                lastDiag = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN2B) { line ->
                     log(line); setProgress(63 + 27 * diagStep(line) / 10, "Testing the brain… $line")
                 }
                 setProgress(90, "Ears next — get ready to read one sentence aloud")
@@ -607,7 +611,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildExport(): JSONObject {
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v5 one-button")
+        root.put("spike", "llama-bro-spike v6 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))

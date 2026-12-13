@@ -35,7 +35,7 @@ object Diagnostics {
         "Tool-call validity >= 90% on scripted set",
         "VoxNexus first word <= 1500 ms; WER on Battles's voice not materially worse than current path",
         "Ambient battery <= 3%/hour screen-off",
-        "Phase 0 kill: NPU+GPU wrong output AND CPU decode < 10 tok/s on 4B-class brain",
+        "Phase 0 kill: NPU+GPU wrong output AND CPU decode < 10 tok/s on 2B-class primary brain",
     )
 
     private val SANITY = listOf(
@@ -62,9 +62,12 @@ object Diagnostics {
         out.put("brain", spec.label)
         out.put("device", "${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
         out.put("android", Build.VERSION.RELEASE)
+        out.put("memAvailableAtStart", memAvailable())
+        out.put("memAvailableNote", "Faraday/other resident apps reduce MemAvailable; closing them before Run test gives the brain more RAM (user choice)")
         val backends = JSONArray()
         val crashedBackends = mutableListOf<String>()
         val passingKinds = mutableSetOf<DeviceKind>()
+        val passingContexts = mutableMapOf<DeviceKind, Int>()
         var cpuTokS = -1.0
         val control = runProbe(ctx, "control-embedder", DeviceKind.Cpu, Models.EMBED, log)
         out.put("embedderControl", control)
@@ -73,12 +76,12 @@ object Diagnostics {
         for (kind in listOf(DeviceKind.Cpu, DeviceKind.Gpu, DeviceKind.Npu)) {
             Breadcrumbs.mark(ctx, "backend:$kind:launch-probe")
             log("== Backend $kind (pinned, no fallback, probe process) ==")
-            val entry = runProbe(ctx, "backend", kind, spec, log)
+            val (entry, contextTokens) = runBackendWithLadder(ctx, spec, kind, log)
             if (entry.optBoolean("crashed")) {
                 val stage = entry.optString("crashStage", "unknown")
                 log("  $kind backend CRASHED at stage $stage — contained in probe process, app alive, continuing to next backend. No fallback was used for $kind.")
                 crashedBackends += "$kind crashed at $stage"
-            } else if (entry.optString("sanity") == "PASS") passingKinds += kind
+            } else if (entry.optString("sanity") == "PASS") { passingKinds += kind; passingContexts[kind] = contextTokens }
             if (kind == DeviceKind.Cpu) cpuTokS = entry.optDouble("cpuDecodeTokPerSec", -1.0)
             backends.put(entry)
         }
@@ -91,7 +94,7 @@ object Diagnostics {
             out.put("verdict", if (allCrashed) "FAIL: CPU, GPU, and NPU probes all crashed.$crashed Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText"
                 else "FAIL: no backend produced correct output.$crashed Verified model bytes and the pre-load memory evidence are recorded; this result does not declare GGUF dead.$controlText")
             log(out.getString("verdict"))
-            if (spec == Models.QWEN) out.put("comparisonArm", runGemmaComparison(ctx, log))
+            if (spec == Models.QWEN2B) out.put("comparisonArm", runGemmaComparison(ctx, log))
             out.put("nativeLogTail", JSONArray(NativeLog.tail(ctx)))
             out.put("breadcrumbs", JSONArray(Breadcrumbs.tail(ctx)))
             return out
@@ -99,7 +102,7 @@ object Diagnostics {
         out.put("chosenBackend", bestKind.name)
         log("Chosen backend (preferred passing backend, NPU>GPU>CPU): $bestKind")
         Breadcrumbs.mark(ctx, "deep:$bestKind:launch-probe")
-        val deep = runProbe(ctx, "deep", bestKind, spec, log)
+        val deep = runProbe(ctx, "deep", bestKind, spec, log, passingContexts[bestKind] ?: 4096)
         if (deep.optBoolean("crashed")) {
             out.put("deepCrash", deep)
             val note = if (crashedBackends.isEmpty()) "" else "; crashed backends: ${crashedBackends.joinToString(", ")}"
@@ -129,6 +132,16 @@ object Diagnostics {
         return out
     }
 
+    private suspend fun runBackendWithLadder(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit): Pair<JSONObject, Int> {
+        val first = runProbe(ctx, "backend", kind, spec, log, 4096)
+        val loadFailure = first.optString("sanity").startsWith("FAIL:") && !first.has("sanityChecks")
+        if (!first.optBoolean("crashed") && !loadFailure) return first to 4096
+        log("retrying $kind at context 2048 (memory ladder)")
+        val second = runProbe(ctx, "backend", kind, spec, log, 2048)
+        second.put("attempt4096", first)
+        return second to 2048
+    }
+
     private suspend fun runGemmaComparison(ctx: Context, log: (String) -> Unit): JSONObject {
         val gemmaFile = Models.file(ctx, Models.GEMMA)
         if (!gemmaFile.isFile) return JSONObject().put("status", "not-downloaded; skipped to keep the test bounded")
@@ -150,18 +163,18 @@ object Diagnostics {
         val entries = JSONArray()
         for (kind in listOf(DeviceKind.Cpu, DeviceKind.Gpu, DeviceKind.Npu)) {
             Breadcrumbs.mark(ctx, "comparison:gemma:backend:$kind:launch-probe")
-            entries.put(runProbe(ctx, "backend", kind, Models.GEMMA, log))
+            entries.put(runBackendWithLadder(ctx, Models.GEMMA, kind, log).first)
         }
         return JSONObject().put("status", "ran (already installed)").put("backends", entries)
     }
 
-    suspend fun probeBackend(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit): JSONObject {
-        val entry = JSONObject().put("requestedBackend", kind.name).put("crashed", false)
+    suspend fun probeBackend(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit, contextTokens: Int = 4096): JSONObject {
+        val entry = JSONObject().put("requestedBackend", kind.name).put("requestedContextTokens", contextTokens).put("crashed", false)
         try {
-            entry.put("preLoadEvidence", preLoadEvidence(ctx, spec, kind, log))
+            entry.put("preLoadEvidence", preLoadEvidence(ctx, spec, kind, log, contextTokens))
             Breadcrumbs.mark(ctx, "backend:$kind:load")
             val t0 = System.currentTimeMillis()
-            val m = Engine.loadBrain(ctx, spec, kind)
+            val m = Engine.loadBrain(ctx, spec, kind, contextTokens)
             entry.put("loadMs", System.currentTimeMillis() - t0).put("loadReportDevice", m.loadReport.device.name)
                 .put("loadReportBackend", m.loadReport.backend).put("loadReportDeviceName", m.loadReport.deviceName)
                 .put("contextSize", m.loadReport.contextSize)
@@ -213,6 +226,7 @@ object Diagnostics {
                 contextSize = com.suhel.llamabro.ContextSize.UpTo(512)
                 ramCacheMib = 0
                 checkpointsPerSlot = 0
+                memoryReserveMib = 128
                 kvCacheType = com.suhel.llamabro.KvCacheType.Q8_0
             }
             out.put("status", "PASS").put("loadReportDevice", m.loadReport.device.name)
@@ -226,7 +240,7 @@ object Diagnostics {
         return out
     }
 
-    private suspend fun preLoadEvidence(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit): JSONObject {
+    private suspend fun preLoadEvidence(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit, contextTokens: Int = 4096): JSONObject {
         val f = Models.file(ctx, spec)
         val p = JSONObject().put("modelFile", f.name).put("modelBytes", f.length())
             .put("expectedBytes", spec.expectedBytes).put("sha256Expected", spec.sha256)
@@ -248,10 +262,15 @@ object Diagnostics {
         Breadcrumbs.mark(ctx, "backend:$kind:estimate")
         val fit = runCatching { Engine.llama(ctx).estimateFit(ModelSource.file(f.absolutePath)) {
             devicePolicy = com.suhel.llamabro.DevicePolicy.Only(kind)
-            contextSize = com.suhel.llamabro.ContextSize.UpTo(8192)
+            contextSize = com.suhel.llamabro.ContextSize.UpTo(contextTokens)
             ramCacheMib = 0
             checkpointsPerSlot = 0
-            kvCacheType = com.suhel.llamabro.KvCacheType.Q8_0
+            memoryReserveMib = 128
+            memoryCheck = com.suhel.llamabro.MemoryCheck.Warn
+            batchSize = 256
+            microBatchSize = 256
+            parallelSlots = 1
+            kvCacheType = com.suhel.llamabro.KvCacheType.Q4_0
             speculative = com.suhel.llamabro.Speculative.Off
         } }
         fit.onSuccess { estimate ->
@@ -264,10 +283,15 @@ object Diagnostics {
         }
         val budget = runCatching { Engine.llama(ctx).memoryBudgetBytes {
             devicePolicy = com.suhel.llamabro.DevicePolicy.Only(kind)
-            contextSize = com.suhel.llamabro.ContextSize.UpTo(8192)
+            contextSize = com.suhel.llamabro.ContextSize.UpTo(contextTokens)
             ramCacheMib = 0
             checkpointsPerSlot = 0
-            kvCacheType = com.suhel.llamabro.KvCacheType.Q8_0
+            memoryReserveMib = 128
+            memoryCheck = com.suhel.llamabro.MemoryCheck.Warn
+            batchSize = 256
+            microBatchSize = 256
+            parallelSlots = 1
+            kvCacheType = com.suhel.llamabro.KvCacheType.Q4_0
             speculative = com.suhel.llamabro.Speculative.Off
         } }
         budget.onSuccess {
@@ -281,12 +305,12 @@ object Diagnostics {
         return p
     }
 
-    suspend fun probeDeep(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit): JSONObject {
-        val out = JSONObject().put("crashed", false)
+    suspend fun probeDeep(ctx: Context, spec: Models.Spec, kind: DeviceKind, log: (String) -> Unit, contextTokens: Int = 4096): JSONObject {
+        val out = JSONObject().put("crashed", false).put("requestedContextTokens", contextTokens)
         try {
-            out.put("preLoadEvidence", preLoadEvidence(ctx, spec, kind, log))
+            out.put("preLoadEvidence", preLoadEvidence(ctx, spec, kind, log, contextTokens))
             Breadcrumbs.mark(ctx, "deep:$kind:load")
-            val m = Engine.loadBrain(ctx, spec, kind)
+            val m = Engine.loadBrain(ctx, spec, kind, contextTokens)
             Breadcrumbs.mark(ctx, "deep:$kind:sustained")
             log("== Sustained decode (600 tokens) ==")
             val chat1 = m.conversation { defaults { reasoning { enableThinking = false } } }
@@ -330,7 +354,7 @@ object Diagnostics {
         return out
     }
 
-    private suspend fun runProbe(ctx: Context, phase: String, kind: DeviceKind, spec: Models.Spec, log: (String) -> Unit): JSONObject {
+    private suspend fun runProbe(ctx: Context, phase: String, kind: DeviceKind, spec: Models.Spec, log: (String) -> Unit, contextTokens: Int = 4096): JSONObject {
         val stamp = System.currentTimeMillis()
         val resultName = "probe-$phase-${kind.name}-$stamp.json"
         val logName = "probe-$phase-${kind.name}-$stamp.log"
@@ -346,6 +370,7 @@ object Diagnostics {
                 try {
                     data.writeString(phase); data.writeString(kind.name); data.writeString(spec.id)
                     data.writeString(resultName); data.writeString(logName)
+                    data.writeInt(contextTokens)
                     service?.transact(1, data, null, IBinder.FLAG_ONEWAY)
                 } catch (_: Exception) { died.set(true) } finally { data.recycle() }
             }
@@ -361,7 +386,7 @@ object Diagnostics {
                 "FAIL: embedder CPU control crashed at stage $stage (contained in probe process)"
             else BreadcrumbLogic.crashSanityText(kind.name, stage)
             log(sanity)
-            return JSONObject().put("requestedBackend", kind.name).put("control", if (phase == "control-embedder") "embedder-cpu" else JSONObject.NULL).put("crashed", true)
+            return JSONObject().put("requestedBackend", kind.name).put("requestedContextTokens", contextTokens).put("control", if (phase == "control-embedder") "embedder-cpu" else JSONObject.NULL).put("crashed", true)
                 .put("crashStage", stage).put("sanity", sanity).put("breadcrumbs", JSONArray(tail))
                 .put("preLoadEvidence", runCatching { JSONObject(File(ctx.filesDir, "probe-evidence-${kind.name}-${spec.id}.json").readText()) }.getOrNull() ?: JSONObject())
                 .put("nativeLogTail", JSONArray(NativeLog.tail(ctx)))
@@ -397,6 +422,10 @@ object Diagnostics {
         cleanup()
         return crash("${Breadcrumbs.readState(ctx)?.second ?: "unknown"} (timeout)")
     }
+
+    private fun memAvailable(): String? = runCatching {
+        File("/proc/meminfo").readLines().firstOrNull { it.startsWith("MemAvailable:") }?.trim()
+    }.getOrNull()
 
     fun batteryReport(ctx: Context): JSONObject {
         val p = ctx.getSharedPreferences("spike", Context.MODE_PRIVATE)

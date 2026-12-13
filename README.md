@@ -1,6 +1,6 @@
-# Llama Bro Spike v5 (standalone, not Faraday) — one button
+# Llama Bro Spike v6 (standalone, not Faraday) — one button
 
-v5 updates v4 in place with the pinned spike signing key. The existing model
+v6 updates v5 in place with the pinned spike signing key. The existing model
 files and Hugging Face token stay in app storage. Install, open, and tap
 **Run test**. The app guides you through the VoxNexus license once, captures a
 copied Hugging Face read token (or accepts a pasted `hf_` token), downloads
@@ -12,17 +12,22 @@ before use. Interrupted downloads resume through `.part` files; a file that
 fails verification is deleted and downloaded once more. Status refreshes use a
 verified size/hash/mtime cache and do not rehash multi-gigabyte files.
 
-Each backend remains explicitly pinned with `DevicePolicy.Only` and runs in a
-throwaway probe process. v5 records pre-load model integrity, `/proc/meminfo`
-MemAvailable, and SDK fit estimates; it uses memory-aware `UpTo(8192)` context,
-zero RAM cache and slot checkpoints, Q8_0 KV cache, and saves SDK Info logs to
-app storage. Results include the last native log lines even when a probe dies.
+Qwen3.5-2B Q4_K_M is the primary brain (about 1.28 GB); the existing Qwen 4B
+file remains a selectable secondary arm under its original cache ID. Each
+backend remains explicitly pinned with `DevicePolicy.Only` and runs in a
+throwaway probe process. v6 records pre-load model integrity, `/proc/meminfo`
+MemAvailable, and SDK fit estimates; it starts at `UpTo(4096)` and retries a
+load failure once at 2048. Loads use zero RAM cache and slot checkpoints,
+Q4_0 KV cache, 128 MiB memory reserve, `Warn` memory checks, batch/micro-batch
+256, one slot, and save SDK Info logs to app storage. Results include the last
+native log lines even when a probe dies.
 Backend order is CPU, GPU, then NPU for diagnosis; the chosen passing backend
 still follows NPU, GPU, CPU preference. If a verified Gemma model is already
-installed, it is tested as a comparison; v5 does not download Gemma in the
+installed, it is tested as a comparison; v6 does not download Gemma in the
 one-button run.
 
-The kill criteria and ears flow remain unchanged. Backend crashes are contained
+The kill criteria and ears flow remain unchanged apart from the phase-0 wording
+now identifying the 2B-class primary brain. Backend crashes are contained
 and reported; a crash result describes the observed model/backend/device and
 does not declare GGUF dead. The v4 signing key is retained so updates install
 in place and keep downloaded files and token.
@@ -36,3 +41,6 @@ no streaming — a possible second ears arm later, not a VoxNexus replacement.
 Gemma comparison, chat, ambient always-listening and memory search live under
 "More options", out of the test path. No silent backend fallback: diagnostics
 pin each backend with DevicePolicy.Only and fail loudly on wrong output.
+
+See [docs/ANALYSIS.md](docs/ANALYSIS.md) for the v5 device evidence and the v6
+memory sizing rationale, model choices, and quality caveat.
