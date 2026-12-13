@@ -40,7 +40,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var bigStatus: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var runBtn: Button
+    private lateinit var stopBtn: Button
     private lateinit var sendBtn: Button
+    private var testJob: Job? = null
     private lateinit var gateScroll: ScrollView
     @Volatile private var testRunning = false
     private var pendingTestAfterPerm = false
@@ -81,7 +83,7 @@ class MainActivity : ComponentActivity() {
 
         root.addView(TextView(this).apply { text = "Llama Bro Spike v8"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v8 · GPU first, then NPU, CPU last only if both fail. Send result always works, even mid-run. Tap Run test; leave the app open on screen."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v8 · GPU first, then NPU, CPU last only if both fail. Stop test halts immediately; Send result always works, even mid-run. Tap Run test; leave the app open on screen."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -91,6 +93,12 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { runTest() }
         }
         root.addView(runBtn)
+        stopBtn = Button(this).apply {
+            text = "■  Stop test"; textSize = 22f; isEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 150)
+            setOnClickListener { stopTest() }
+        }
+        root.addView(stopBtn)
         sendBtn = Button(this).apply {
             text = "Send result (always works, even mid-run)"; textSize = 20f; isEnabled = true
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 150)
@@ -325,13 +333,15 @@ class MainActivity : ComponentActivity() {
                 val checked = Downloader.download(spec.url, f, expectedBytes = spec.expectedBytes,
                     expectedSha256 = spec.sha256,
                     onIntegrityProgress = { done, total -> log("Verifying ${spec.id}: ${done / 1_000_000}/${total / 1_000_000} MB") }) { done, total ->
+                    if (testJob?.isCancelled == true) throw CancellationException("stopped by user")
                     if (total > 0) setProgress(from + ((to - from) * done / total).toInt(),
                         "Downloading $plain… ${done / 1_000_000} of ${total / 1_000_000} MB")
                 }
                 if (checked?.verified == true) { finalResult = checked; break }
                 f.delete(); part.delete(); Models.clearVerified(this, spec)
                 lastFailure = IllegalStateException("Downloader completed without an integrity result for ${spec.label}")
-            } catch (e: Exception) {
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
                 lastFailure = e
                 if (attempt == 0 && part.exists() && part.length() != spec.expectedBytes) part.delete()
             }
@@ -532,9 +542,9 @@ class MainActivity : ComponentActivity() {
     private fun startTest() {
         if (testRunning) return
         testRunning = true; diagLines = 0
-        runBtn.isEnabled = false; sendBtn.isEnabled = true // v7: partial results always sendable
+        runBtn.isEnabled = false; stopBtn.isEnabled = true; sendBtn.isEnabled = true // v7: partial results always sendable
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        scope.launch {
+        testJob = scope.launch {
             try {
                 Breadcrumbs.setState(this@MainActivity, "running", "test:start")
                 val memAvailable = runCatching { File("/proc/meminfo").readLines().firstOrNull { it.startsWith("MemAvailable:") }?.trim() }.getOrNull() ?: "unavailable"
@@ -574,9 +584,11 @@ class MainActivity : ComponentActivity() {
                 autosavePartial()
                 setProgress(90, "Ears next — get ready to read one sentence aloud")
                 Breadcrumbs.mark(this@MainActivity, "ears-asr")
-                asrResult = runCatching { withTimeoutOrNull(60_000) { doAsrCheck() } ?: throw IllegalStateException("ears stage timed out after 60000 ms (watchdog)") }.getOrElse {
-                    log("ASR check skipped/failed: ${it.message}")
-                    JSONObject().put("status", "failed").put("error", it.message)
+                asrResult = try { withTimeoutOrNull(60_000) { doAsrCheck() } ?: throw IllegalStateException("ears stage timed out after 60000 ms (watchdog)") }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    log("ASR check skipped/failed: ${e.message}")
+                    JSONObject().put("status", "failed").put("error", e.message)
                         .put("earsModel", Ears.LABEL).put("voxnexusTested", true)
                 }
                 autosavePartial()
@@ -587,6 +599,11 @@ class MainActivity : ComponentActivity() {
                 getSharedPreferences("spike", MODE_PRIVATE).edit()
                     .putString("lastResultJson", buildExport().toString()).apply()
                 sendBtn.isEnabled = true
+            } catch (e: CancellationException) {
+                autosavePartial()
+                Breadcrumbs.setState(this@MainActivity, "done", "test:stopped-by-user")
+                log("Test stopped by Battles (Stop test). Partial results kept; Send result works.")
+                bigStatus.text = "Stopped. Partial results kept — tap Send result, or Run test to start again."
             } catch (e: Exception) {
                 autosavePartial()
                 Breadcrumbs.setState(this@MainActivity, "done", "test:stopped")
@@ -601,11 +618,27 @@ class MainActivity : ComponentActivity() {
                 }
                 bigStatus.text = "Stopped: ${e.message}\nTap Run test again — downloads pick up where they left off."
             } finally {
-                testRunning = false; runBtn.isEnabled = true
+                testRunning = false; runBtn.isEnabled = true; stopBtn.isEnabled = false; sendBtn.isEnabled = true; testJob = null
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 refreshStatus()
             }
         }
+    }
+
+    /** Stop test (v8): halt immediately, kill the probe, keep partials. */
+    private fun stopTest() {
+        if (!testRunning) { log("Stop test tapped: no test running."); return }
+        log("Stop test tapped — halting run, killing probe process, keeping partial results.")
+        // Kill the foreground probe first so a glacial native stage dies now,
+        // not at its watchdog limit.
+        runCatching { stopService(Intent(this, ProbeService::class.java)) }
+        runCatching { getSystemService(android.app.ActivityManager::class.java)?.killBackgroundProcesses(packageName) }
+        testJob?.cancel(CancellationException("stopped by user"))
+        autosavePartial()
+        Breadcrumbs.setState(this, "done", "test:stopped-by-user")
+        testRunning = false; runBtn.isEnabled = true; stopBtn.isEnabled = false; sendBtn.isEnabled = true
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        bigStatus.text = "Stopped. Partial results kept — tap Send result, or Run test to start again."
     }
 
     private var diagLines = 0

@@ -337,3 +337,11 @@ criteria (decode >=15 tok/s, TTFT <=2 s) fail. MemAvailable at start
 - Watchdogs, always-sendable partial export, foreground probe, largeHeap,
   4B-first with automatic 2B fallback, kill criteria, and pinned signing
   unchanged. versionCode 8; installs over v7, models/token preserved.
+- Stop test button (added to v8 before Battles's run): enabled only while a
+  test runs; tap stops the foreground probe service, kills background
+  processes (the :probe process dies immediately, not at its watchdog
+  limit), cancels the test coroutine, autosaves partials, records
+  `test:stopped-by-user`, and re-enables Run/Send. Cancellation is rethrown
+  through ensureModel (no download retry) and the ears stage (not recorded
+  as an ASR failure); download progress callbacks abort on cancel. Partial
+  results remain sendable after stopping.
