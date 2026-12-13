@@ -58,8 +58,11 @@ re-open button.
 ## Symptom and root cause
 
 On Fold 6, v3 would not install over v2. The signing certificate changed between
-builds: v2 had SHA-256 `edb4040b55832b7f0ec39c996c674e2f7f5125d16047a312201ec6fa460018e7`,
-while v3 had `95e9d6f84d2b28b3d8579b272674ae04e3a5479115b4f42d18a827c65c036e13`.
+builds: v2 had SHA-256 `22b15eba79e9c8e2932ba094575b28a2eaf889c3ec69fbaa1c4cc02fdf0b88bf`,
+while v3 had `10c2f9cc38e6150433bc5ac8c00639b0fac0a2ef114db2425f8b8855c136eada`.
+The v2 certificate's notBefore time was 2026-12-11 18:50:19 GMT and the v3
+certificate's was 2026-12-12 23:49:47 GMT, matching each CI build time and proving
+a fresh debug key was generated for each run.
 `app/build.gradle.kts` had no `signingConfigs`, and the empty debug build type
 let Android Gradle Plugin use its default debug key. CI runs `assembleDebug` on
 a fresh `ubuntu-latest` runner each time, so each run generated a new
