@@ -20,17 +20,17 @@ jobs:
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Rename unique
-        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v6-debug.apk && ls -lh llamabro-spike-v6-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v7-debug.apk && ls -lh llamabro-spike-v7-debug.apk
       - name: Verify APK signing certificate
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           test -x "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs llamabro-spike-v6-debug.apk
+          "$APKSIGNER" verify --print-certs llamabro-spike-v7-debug.apk
       - uses: actions/upload-artifact@v4
-        with: { name: llamabro-spike-v6, path: llamabro-spike-v6-debug.apk }
+        with: { name: llamabro-spike-v7, path: llamabro-spike-v7-debug.apk }
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release delete spike-v6 --yes --cleanup-tag || true
-          gh release create spike-v6 llamabro-spike-v6-debug.apk --title "Llama Bro Spike v6" --notes "v6 retries the SAME Qwen3.5-4B Q4_K_M first: foreground-service probe (top-app priority), largeHeap, memoryReserveMib 128 (SDK default 512 was deducted from budget), context ladder 4096 to 2048, KV Q4_0, batch 256, ActivityManager MemoryInfo/memoryClass captured. Only if 4B still fails does it download and test Qwen3.5-2B fallback. Pinned signing key; installs over v5."
+          gh release delete spike-v7 --yes --cleanup-tag || true
+          gh release create spike-v7 llamabro-spike-v7-debug.apk --title "Llama Bro Spike v7" --notes "v7: per-stage watchdogs (load/sanity/decode/ttft/tool/ears hard limits; timeout records stage+elapsed, kills probe, ladder continues), Send result always enabled with partial autosave after every stage, CPU decode capped 64 tokens with progress logging (v6 froze at cpu-decode: ~60s per 32-token sanity on CPU, 400-token decode could not finish), sustained 256, tool 128, finish reasons recorded. Foreground probe + 4B-first ladder kept. Pinned signing; installs over v6."

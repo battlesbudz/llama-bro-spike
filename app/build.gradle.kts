@@ -10,8 +10,8 @@ android {
         applicationId = "com.battlesbudz.llamabrospike"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.6.0-spike6"
+        versionCode = 7
+        versionName = "0.7.0-spike7"
         ndk { abiFilters += "arm64-v8a" }
     }
     // Spike-only committed debug key; never reuse for Faraday or production. It lets CI builds install over each other.

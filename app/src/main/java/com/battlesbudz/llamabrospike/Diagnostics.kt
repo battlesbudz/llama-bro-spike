@@ -57,7 +57,7 @@ object Diagnostics {
         "Text Andrea that I am on my way home." to "send_message",
     )
 
-    suspend fun runBrainChecks(ctx: Context, spec: Models.Spec, log: (String) -> Unit): JSONObject {
+    suspend fun runBrainChecks(ctx: Context, spec: Models.Spec, log: (String) -> Unit, onPartial: (JSONObject) -> Unit = {}): JSONObject {
         val out = JSONObject()
         out.put("brain", spec.label)
         out.put("device", "${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
@@ -71,7 +71,7 @@ object Diagnostics {
         val passingContexts = mutableMapOf<DeviceKind, Int>()
         var cpuTokS = -1.0
         val control = runProbe(ctx, "control-embedder", DeviceKind.Cpu, Models.EMBED, log)
-        out.put("embedderControl", control)
+        out.put("embedderControl", control); onPartial(out)
         if (control.optBoolean("crashed")) log("Embedder CPU control crashed; results indicate an engine/file-system level possibility, not a Qwen-only architecture conclusion.")
 
         for (kind in listOf(DeviceKind.Cpu, DeviceKind.Gpu, DeviceKind.Npu)) {
@@ -84,7 +84,7 @@ object Diagnostics {
                 crashedBackends += "$kind crashed at $stage"
             } else if (entry.optString("sanity") == "PASS") { passingKinds += kind; passingContexts[kind] = contextTokens }
             if (kind == DeviceKind.Cpu) cpuTokS = entry.optDouble("cpuDecodeTokPerSec", -1.0)
-            backends.put(entry)
+            backends.put(entry); out.put("backends", backends); onPartial(out)
         }
         out.put("backends", backends)
         val bestKind = listOf(DeviceKind.Npu, DeviceKind.Gpu, DeviceKind.Cpu).firstOrNull { it in passingKinds }
@@ -104,6 +104,7 @@ object Diagnostics {
         log("Chosen backend (preferred passing backend, NPU>GPU>CPU): $bestKind")
         Breadcrumbs.mark(ctx, "deep:$bestKind:launch-probe")
         val deep = runProbe(ctx, "deep", bestKind, spec, log, passingContexts[bestKind] ?: 4096)
+        out.put("deepRaw", deep); onPartial(out)
         if (deep.optBoolean("crashed")) {
             out.put("deepCrash", deep)
             val note = if (crashedBackends.isEmpty()) "" else "; crashed backends: ${crashedBackends.joinToString(", ")}"
@@ -208,18 +209,36 @@ object Diagnostics {
                 val chat = m.conversation(system = "Answer exactly as instructed, briefly.") {
                     defaults { sampling { temperature = 0f }; reasoning { enableThinking = false } }
                 }
+                val s0 = System.currentTimeMillis()
                 val r = Engine.streamSend(chat, prompt, maxTokens = 32, temperature = 0f)
+                log("  sanity $i wall ${System.currentTimeMillis() - s0} ms finish=${r.finishReason} ttft=${r.ttftMs} ms")
                 val ok = r.text.contains(expect, ignoreCase = true); if (ok) passed++
                 checks.put(JSONObject().put("prompt", prompt).put("expect", expect).put("got", r.text.trim().take(200))
-                    .put("pass", ok).put("tokPerSec", r.timings?.predictedPerSecond ?: JSONObject.NULL))
+                    .put("pass", ok).put("tokPerSec", r.timings?.predictedPerSecond ?: JSONObject.NULL)
+                    .put("finishReason", r.finishReason).put("wallMs", r.totalMs).put("ttftMs", r.ttftMs))
                 log("  sanity [$expect] ${if (ok) "PASS" else "FAIL"}: ${r.text.trim().take(80)}")
             }
             entry.put("sanityChecks", checks).put("sanity", if (passed == SANITY.size) "PASS" else "FAIL ($passed/${SANITY.size}) — wrong output on this backend")
+            savePartial(ctx, kind, entry)
             if (kind == DeviceKind.Cpu) {
                 Breadcrumbs.mark(ctx, "backend:$kind:cpu-decode")
-                val chat = m.conversation { defaults { reasoning { enableThinking = false } } }
-                val r = Engine.streamSend(chat, "Write a long detailed story about a lighthouse keeper and a storm, at least 400 words.", maxTokens = 400)
+                // v7 cap: 64 tokens (was 400). v6 sanity runs took ~60 s per
+                // 32 tokens on CPU, so 400 tokens could not finish; the
+                // special_eos warning also means maxTokens may be the only
+                // stop. Progress is logged so a slow decode is visible.
+                val chat = m.conversation { defaults { sampling { temperature = 0f }; reasoning { enableThinking = false } } }
+                var chars = 0; var lastLog = System.currentTimeMillis(); val d0 = lastLog
+                val r = Engine.streamSend(chat, "Write a detailed story about a lighthouse keeper and a storm.", maxTokens = 64, temperature = 0f) { delta ->
+                    chars += delta.length
+                    val now = System.currentTimeMillis()
+                    if (now - lastLog >= 10_000) { lastLog = now; log("  cpu-decode progress: $chars chars in ${now - d0} ms") }
+                }
                 entry.put("cpuDecodeTokPerSec", r.timings?.predictedPerSecond ?: -1.0)
+                    .put("cpuDecodeTokens", r.timings?.predictedTokens ?: JSONObject.NULL)
+                    .put("cpuDecodeWallMs", r.totalMs).put("cpuDecodeFinishReason", r.finishReason)
+                    .put("cpuDecodeTextSample", r.text.trim().take(200))
+                log("  cpu-decode done: ${r.timings?.predictedTokens} tokens, ${r.timings?.predictedPerSecond} tok/s, wall ${r.totalMs} ms, finish=${r.finishReason}")
+                savePartial(ctx, kind, entry)
             }
         } catch (e: Exception) {
             entry.put("sanity", "FAIL: ${e.javaClass.simpleName}: ${e.message}")
@@ -327,9 +346,9 @@ object Diagnostics {
             Breadcrumbs.mark(ctx, "deep:$kind:load")
             val m = Engine.loadBrain(ctx, spec, kind, contextTokens)
             Breadcrumbs.mark(ctx, "deep:$kind:sustained")
-            log("== Sustained decode (600 tokens) ==")
+            log("== Sustained decode (256 tokens, v7 cap) ==")
             val chat1 = m.conversation { defaults { reasoning { enableThinking = false } } }
-            val sustained = Engine.streamSend(chat1, "Write a long, detailed story about a lighthouse keeper, a storm, and a dog. Keep going with rich detail for many paragraphs.", maxTokens = 600)
+            val sustained = Engine.streamSend(chat1, "Write a long, detailed story about a lighthouse keeper, a storm, and a dog. Keep going with rich detail for many paragraphs.", maxTokens = 256, temperature = 0f)
             val tokS = sustained.timings?.predictedPerSecond ?: -1.0
             out.put("sustained", JSONObject().put("predictedTokens", sustained.timings?.predictedTokens ?: JSONObject.NULL)
                 .put("tokPerSec", tokS).put("wallMs", sustained.totalMs).put("pass15TokS", tokS >= 15.0))
@@ -352,7 +371,7 @@ object Diagnostics {
                 Breadcrumbs.mark(ctx, "deep:$kind:tool:$i")
                 val (promptText, expect) = pair
                 Engine.toolLog.clear(); val chat = Engine.conversation(ctx, m)
-                val r = Engine.streamSend(chat, promptText, maxTokens = 256, temperature = 0f)
+                val r = Engine.streamSend(chat, promptText, maxTokens = 128, temperature = 0f)
                 val pending = chat.pendingApproval.value
                 val called = (r.toolCalls + listOfNotNull(pending?.name)).distinct()
                 if (pending != null) runCatching { chat.approve(pending.id).collect {} }
@@ -367,6 +386,14 @@ object Diagnostics {
             out.put("error", "${e.javaClass.simpleName}: ${e.message}")
         } finally { Engine.closeBrain() }
         return out
+    }
+
+    private fun savePartial(ctx: Context, kind: DeviceKind, entry: JSONObject) {
+        runCatching {
+            val f = File(ctx.filesDir, "probe-partial-${kind.name}.json")
+            val temp = File(f.parentFile, f.name + ".tmp")
+            temp.writeText(entry.toString()); if (!temp.renameTo(f)) { f.delete(); temp.renameTo(f) }
+        }
     }
 
     private suspend fun runProbe(ctx: Context, phase: String, kind: DeviceKind, spec: Models.Spec, log: (String) -> Unit, contextTokens: Int = 4096): JSONObject {
@@ -418,6 +445,21 @@ object Diagnostics {
         }
         while (System.currentTimeMillis() < deadline) {
             forwardLogs()
+            // Main-side stage watchdog backstop (v7): if the probe's own
+            // watchdog failed, enforce the stage limit here, kill the probe
+            // process, record stage + elapsed, and continue the ladder.
+            val state = Breadcrumbs.readState(ctx)
+            if (state != null && StageLimits.timedOut(state.second, state.third, System.currentTimeMillis() - 45_000)) {
+                val stage = state.second; val elapsed = System.currentTimeMillis() - state.third
+                log("Stage watchdog: $phase/$kind stage $stage exceeded limit ${StageLimits.limitMs(stage)} ms (elapsed $elapsed ms); killing probe, continuing ladder.")
+                cleanup()
+                runCatching { appCtx.stopService(Intent(appCtx, ProbeService::class.java)) }
+                runCatching { ctx.getSystemService(android.app.ActivityManager::class.java)?.killBackgroundProcesses(ctx.packageName) }
+                val entry = crash(stage)
+                entry.put("timedOut", true).put("stageElapsedMs", elapsed).put("stageLimitMs", StageLimits.limitMs(stage))
+                    .put("sanity", "FAIL: $kind stage $stage timed out after $elapsed ms (limit ${StageLimits.limitMs(stage)} ms); probe killed by main watchdog, ladder continues, no fallback used for $kind")
+                return entry
+            }
             if (resultFile.exists()) {
                 val parsed = runCatching { JSONObject(resultFile.readText()) }.getOrNull()
                 if (parsed != null) { forwardLogs(); cleanup(); parsed.put("nativeLogTail", JSONArray(NativeLog.tail(ctx))); logFile.delete(); resultFile.delete(); return parsed }

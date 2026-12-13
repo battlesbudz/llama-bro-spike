@@ -259,3 +259,49 @@ so weights are mmap'd by the runtime and cannot be toggled from Kotlin.
 Downsizing happens only if 4B still cannot load/pass in this configuration:
 the same Run test then downloads Qwen3.5-2B Q4_K_M and runs the identical
 ladder, with both results in one JSON (primary4B + fallback2B).
+
+# Spike v7: stage watchdogs + always-sendable partial results
+
+## v6 device evidence (2026-12-12 23:17 EST, Battles screenshot)
+
+Foreground probe worked: CPU load succeeded, sanity 0/1/2 ran, then the run
+sat at `backend:Cpu:cpu-decode` with no progress and no way to send partial
+logs. Breadcrumb timestamps in the screenshot: CPU load stage start
+1797134830929, sanity:0 at +51 s (load duration), sanity:1 at +64 s,
+sanity:2 at +56 s, cpu-decode at +41 s. Each 32-token sanity generation took
+roughly a minute on CPU (prefill + decode), so the 400-token CPU decode
+could not finish inside the old 12-minute whole-probe watchdog. It was
+glacial, not necessarily hung — but indistinguishable from a freeze, which
+is the defect. Contributing: decode had no temperature pin, no progress
+logging, and the native log's `special_eos_id is not in special_eog_ids`
+warning means the model's stop token may never terminate generation, making
+maxTokens the only stop. Thread count is not exposed by this SDK's
+ModelConfig (no threads field used anywhere in the spike); batch/microBatch
+256 retained from v6.
+
+## v7 changes
+
+- Per-stage watchdog (StageLimits): estimate 90 s, sanity 180 s each,
+  cpu-decode 180 s, sustained 300 s, ttft 240 s, tool 180 s each, load
+  240 s, embedder 180 s, ears 60 s; downloads exempt (network, progress
+  logged). The probe process polls its breadcrumb stage clock every 2 s; on
+  expiry it writes a timeout result (stage, elapsed, limit, breadcrumbs,
+  native log tail), marks the breadcrumb, and kills itself so the ladder
+  continues. The main process enforces the same limit + 45 s grace as a
+  backstop (stopService + killBackgroundProcesses) and records the timeout
+  entry itself. Ears wrapped in a 60 s timeout in the main process.
+- Partial results always sendable: Send result is enabled at all times,
+  including mid-run. Result JSON autosaves (SharedPreferences + filesDir
+  last-result.json) after embedder control, after every backend, after deep
+  checks, after ears, and on any exception. Export always builds fresh from
+  whatever exists: partial flag, testRunning, current run state/stage,
+  UI log tail, probe-partial-*.json and probe-evidence-*.json files,
+  breadcrumbs, native log tail. Probe also writes probe-partial-<backend>.json
+  after sanity and after cpu-decode.
+- Decode caps: CPU decode 400 -> 64 tokens at temperature 0 with progress
+  logged every 10 s (chars + elapsed); sustained 600 -> 256; tool cases
+  256 -> 128. Finish reason, wall time, TTFT, and token counts recorded per
+  sanity/decode so an EOS-stop failure is visible in evidence.
+- Foreground-service probe, largeHeap, 4B-first ladder with 2B fallback,
+  kill criteria, and pinned signing unchanged. versionCode 7; installs
+  over v6, models/token preserved.

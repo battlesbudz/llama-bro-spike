@@ -79,9 +79,9 @@ class MainActivity : ComponentActivity() {
             views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
 
-        root.addView(TextView(this).apply { text = "Llama Bro Spike v6"; textSize = 26f; setTextColor(Color.WHITE) })
+        root.addView(TextView(this).apply { text = "Llama Bro Spike v7"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v6 · Qwen 4B retry with foreground probe + fixed memory budget. Tap Run test; leave the app open on screen."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v7 · per-stage watchdogs + Send result always works, even mid-run or after a freeze. Tap Run test; leave the app open on screen."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -92,7 +92,7 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(runBtn)
         sendBtn = Button(this).apply {
-            text = "Send result"; textSize = 20f; isEnabled = false
+            text = "Send result (always works, even mid-run)"; textSize = 20f; isEnabled = true
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 150)
             setOnClickListener { exportJson() }
         }
@@ -237,7 +237,7 @@ class MainActivity : ComponentActivity() {
             val tail = Breadcrumbs.tail(this).joinToString("\n")
             log("Breadcrumbs:\n$tail")
             log("Native log tail:\n${NativeLog.tail(this).joinToString("\n")}")
-            bigStatus.text = "Last run died at: $stage. Tap Run test — v6 contains backend crashes and continues automatically."
+            bigStatus.text = "Last run died at: $stage. Tap Send result to send the partial logs, or Run test to redo it."
             getSharedPreferences("spike", MODE_PRIVATE).edit().putString("lastCrashStage", stage)
                 .putString("lastCrashBreadcrumbs", tail).commit()
             Breadcrumbs.setState(this, "crashed-reported", stage)
@@ -532,7 +532,7 @@ class MainActivity : ComponentActivity() {
     private fun startTest() {
         if (testRunning) return
         testRunning = true; diagLines = 0
-        runBtn.isEnabled = false; sendBtn.isEnabled = false
+        runBtn.isEnabled = false; sendBtn.isEnabled = true // v7: partial results always sendable
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         scope.launch {
             try {
@@ -558,24 +558,28 @@ class MainActivity : ComponentActivity() {
                 downloadEarsSuspend(58, 63)
                 setProgress(63, "Testing the brain on this phone's chips… a few minutes, just leave it")
                 Breadcrumbs.mark(this@MainActivity, "brain-diagnostics")
-                val diag4b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN) { line ->
+                val diag4b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN, { line ->
                     log(line); setProgress(63 + 27 * diagStep(line) / 10, "Testing the 4B brain… $line")
-                }
+                }) { partial -> lastDiag = partial; autosavePartial() }
                 lastDiag = if (diag4b.has("chosenBackend")) diag4b else {
                     log("4B still could not load/pass with foreground probe and fixed budget; downsizing to 2B fallback with evidence recorded.")
                     Breadcrumbs.mark(this@MainActivity, "download:qwen2b-fallback")
                     ensureModel(Models.QWEN2B, 85, 88, "the Qwen 2B fallback brain")
-                    val diag2b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN2B) { line -> log(line) }
+                    val diag2b = Diagnostics.runBrainChecks(this@MainActivity, Models.QWEN2B, { line -> log(line) }) { partial ->
+                        lastDiag = JSONObject().put("primary4B", diag4b).put("fallback2BPartial", partial); autosavePartial()
+                    }
                     JSONObject().put("primary4B", diag4b).put("fallback2B", diag2b)
                         .put("verdict", "4B: " + diag4b.optString("verdict") + " | 2B fallback: " + diag2b.optString("verdict"))
                 }
+                autosavePartial()
                 setProgress(90, "Ears next — get ready to read one sentence aloud")
                 Breadcrumbs.mark(this@MainActivity, "ears-asr")
-                asrResult = runCatching { doAsrCheck() }.getOrElse {
+                asrResult = runCatching { withTimeoutOrNull(60_000) { doAsrCheck() } ?: throw IllegalStateException("ears stage timed out after 60000 ms (watchdog)") }.getOrElse {
                     log("ASR check skipped/failed: ${it.message}")
                     JSONObject().put("status", "failed").put("error", it.message)
                         .put("earsModel", Ears.LABEL).put("voxnexusTested", true)
                 }
+                autosavePartial()
                 setProgress(100, "Done. Tap Send result.")
                 Breadcrumbs.setState(this@MainActivity, "done", "test:done")
                 val verdict = lastDiag?.optString("verdict") ?: ""
@@ -584,6 +588,7 @@ class MainActivity : ComponentActivity() {
                     .putString("lastResultJson", buildExport().toString()).apply()
                 sendBtn.isEnabled = true
             } catch (e: Exception) {
+                autosavePartial()
                 Breadcrumbs.setState(this@MainActivity, "done", "test:stopped")
                 log("Test stopped: ${e.javaClass.simpleName}: ${e.message}")
                 if ((e.message ?: "").contains("401") || (e.message ?: "").contains("403")) {
@@ -620,7 +625,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildExport(): JSONObject {
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v6 one-button")
+        root.put("spike", "llama-bro-spike v7 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", lastDiag ?: JSONObject().put("status", "not run"))
@@ -631,15 +636,33 @@ class MainActivity : ComponentActivity() {
         root.put("nativeLogTail", org.json.JSONArray(NativeLog.tail(this)))
         root.put("transcriptCount", Store.all(this).size)
         root.put("breadcrumbs", org.json.JSONArray(Breadcrumbs.tail(this)))
+        root.put("partial", testRunning || lastDiag == null)
+        root.put("testRunning", testRunning)
+        Breadcrumbs.readState(this)?.let { root.put("runState", JSONObject().put("state", it.first).put("stage", it.second).put("stageStartMs", it.third)) }
+        if (::logView.isInitialized) root.put("logTail", logView.text.toString().takeLast(8000))
+        val partials = JSONObject()
+        filesDir.listFiles()?.filter { it.name.startsWith("probe-partial-") || it.name.startsWith("probe-evidence-") }
+            ?.forEach { f -> runCatching { partials.put(f.name, JSONObject(f.readText())) } }
+        root.put("partialProbeFiles", partials)
         val prefs = getSharedPreferences("spike", MODE_PRIVATE)
         prefs.getString("lastCrashStage", null)?.let { root.put("lastCrashStage", it) }
         prefs.getString("lastCrashBreadcrumbs", null)?.let { root.put("lastCrashBreadcrumbs", it) }
         return root
     }
 
+    private fun autosavePartial() {
+        runCatching {
+            getSharedPreferences("spike", MODE_PRIVATE).edit()
+                .putString("lastResultJson", buildExport().toString()).apply()
+            val f = File(filesDir, "last-result.json"); val temp = File(filesDir, "last-result.json.tmp")
+            temp.writeText(buildExport().toString(2)); if (!temp.renameTo(f)) { f.delete(); temp.renameTo(f) }
+        }
+    }
+
     private fun exportJson() {
-        val saved = getSharedPreferences("spike", MODE_PRIVATE).getString("lastResultJson", null)
-        val text = if (lastDiag == null && saved != null) saved else buildExport().toString(2)
+        // v7: always export whatever exists right now — mid-run, frozen
+        // stage, partial probe files, breadcrumbs, native log, UI log tail.
+        val text = buildExport().toString(2)
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "Llama Bro Spike result")

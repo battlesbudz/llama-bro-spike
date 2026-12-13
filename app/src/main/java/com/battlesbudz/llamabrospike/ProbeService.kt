@@ -62,10 +62,33 @@ class ProbeService : Service() {
             val log: (String) -> Unit = { line -> runCatching {
                 FileOutputStream(logFile, true).use { out -> out.write("$line\n".toByteArray(Charsets.UTF_8)); out.flush(); out.fd.sync() }
             } }
-            val timeout = if (phase == "deep") 25L * 60_000 else 12L * 60_000
+            // Per-stage watchdog (v7): poll the breadcrumb stage clock; on
+            // expiry write a timeout result (partial evidence included) and
+            // kill this probe process so the main ladder continues.
+            val overallDeadline = System.currentTimeMillis() + if (phase == "deep") 25L * 60_000 else 15L * 60_000
             val watchdog = Thread {
-                try { Thread.sleep(timeout); Breadcrumbs.mark(this, "probe:$phase:$backendName:watchdog-timeout"); Process.killProcess(Process.myPid()) }
-                catch (_: InterruptedException) { }
+                try {
+                    while (true) {
+                        Thread.sleep(2_000)
+                        val state = Breadcrumbs.readState(this)
+                        val stage = state?.second ?: "unknown"
+                        val stageStart = state?.third ?: System.currentTimeMillis()
+                        val now = System.currentTimeMillis()
+                        if (StageLimits.timedOut(stage, stageStart, now) || now > overallDeadline) {
+                            val elapsed = now - stageStart
+                            Breadcrumbs.mark(this, "probe:$phase:$backendName:stage-timeout:$stage")
+                            writeResult(resultFile, JSONObject()
+                                .put("requestedBackend", backendName).put("phase", phase)
+                                .put("crashed", true).put("timedOut", true)
+                                .put("crashStage", stage).put("stageElapsedMs", elapsed)
+                                .put("stageLimitMs", StageLimits.limitMs(stage))
+                                .put("sanity", "FAIL: $backendName stage $stage timed out after ${elapsed} ms (limit ${StageLimits.limitMs(stage)} ms); probe killed by watchdog, ladder continues, no fallback used for $backendName")
+                                .put("breadcrumbs", org.json.JSONArray(Breadcrumbs.tail(this)))
+                                .put("nativeLogTail", org.json.JSONArray(NativeLog.tail(this))))
+                            Process.killProcess(Process.myPid())
+                        }
+                    }
+                } catch (_: InterruptedException) { }
             }.apply { isDaemon = true; start() }
             val result = try {
                 val spec = Models.ALL.first { it.id == specId }
