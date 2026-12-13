@@ -458,10 +458,8 @@ object Diagnostics {
             if (partial != null) {
                 if (partial.has("sanityChecks")) entry.put("sanityChecks", partial.get("sanityChecks"))
                 entry.put("sanityPassed", partial.optBoolean("sanityPassed") || partial.optString("sanity") == "PASS")
-                if (partial.has("cpuDecodeTokPerSec")) entry.put("decodeTokPerSec", r.timings?.predictedPerSecond ?: -1.0)
-                    .put("decodePromptTokens", r.timings?.promptTokens ?: JSONObject.NULL)
-                    .put("decodePromptPerSecond", r.timings?.promptPerSecond ?: JSONObject.NULL)
-                    .put("cpuDecodeTokPerSec", partial.get("cpuDecodeTokPerSec"))
+                if (partial.has("cpuDecodeTokPerSec")) entry.put("cpuDecodeTokPerSec", partial.get("cpuDecodeTokPerSec"))
+                if (partial.has("decodeTokPerSec")) entry.put("decodeTokPerSec", partial.get("decodeTokPerSec"))
             }
             return entry
         }
