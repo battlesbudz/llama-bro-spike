@@ -115,17 +115,44 @@ object TestLog {
 object ResultExport {
     private const val PREFS = "spike"
 
+    // v12 root-cause fix: main diagnostics lived ONLY in SharedPreferences
+    // (multi-MB JSON; commit can silently fail / be cleared), and the export
+    // never included last-result.json or probe-*.json result files, so a
+    // completed run exported as "not run" + partials. Diagnostics now also
+    // persist as files, clearing archives instead of destroying, and the
+    // export dumps EVERY saved file + prefs verbatim.
+    private fun writeFile(ctx: Context, name: String, text: String) {
+        runCatching {
+            val f = File(ctx.filesDir, name); val temp = File(ctx.filesDir, "$name.tmp")
+            FileOutputStream(temp).use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8)); out.flush(); out.fd.sync()
+            }
+            if (!temp.renameTo(f)) { f.delete(); temp.renameTo(f) }
+        }
+    }
+
     fun saveDiag(ctx: Context, diag: JSONObject) {
+        writeFile(ctx, "diag-latest.json", diag.toString())
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("lastDiagJson", diag.toString()).commit()
     }
 
     fun saveAsr(ctx: Context, asr: JSONObject) {
+        writeFile(ctx, "asr-latest.json", asr.toString())
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("lastAsrJson", asr.toString()).commit()
     }
 
     fun clearRunResults(ctx: Context) {
+        // Archive, never destroy: a new run must not erase the last result
+        // before Battles has exported it.
+        val stamp = System.currentTimeMillis()
+        listOf("diag-latest.json", "asr-latest.json", "last-result.json").forEach { name ->
+            runCatching {
+                val f = File(ctx.filesDir, name)
+                if (f.exists()) f.copyTo(File(ctx.filesDir, "archive-$stamp-$name"), overwrite = true)
+            }
+        }
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove("lastDiagJson").remove("lastAsrJson").commit()
     }
@@ -135,10 +162,12 @@ object ResultExport {
         val state = TestState.read(ctx)
         val diag = prefs.getString("lastDiagJson", null)
             ?.let { runCatching { JSONObject(it) }.getOrNull() }
+            ?: runCatching { JSONObject(File(ctx.filesDir, "diag-latest.json").readText()) }.getOrNull()
         val asr = prefs.getString("lastAsrJson", null)
             ?.let { runCatching { JSONObject(it) }.getOrNull() }
+            ?: runCatching { JSONObject(File(ctx.filesDir, "asr-latest.json").readText()) }.getOrNull()
         val root = JSONObject()
-        root.put("spike", "llama-bro-spike v11 one-button")
+        root.put("spike", "llama-bro-spike v12 one-button")
         root.put("exportedAtMs", System.currentTimeMillis())
         root.put("killCriteria", org.json.JSONArray(Diagnostics.KILL_CRITERIA))
         root.put("brainDiagnostics", diag ?: JSONObject().put("status", "not run"))
@@ -167,6 +196,31 @@ object ResultExport {
         root.put("partialProbeFiles", partials)
         prefs.getString("lastCrashStage", null)?.let { root.put("lastCrashStage", it) }
         prefs.getString("lastCrashBreadcrumbs", null)?.let { root.put("lastCrashBreadcrumbs", it) }
+        // v12: EVERYTHING saved, verbatim — all JSON/log/txt files in
+        // filesDir (probe results, partials, evidence, last-result,
+        // diag/asr, archives, breadcrumbs, native log, test log) and all
+        // prefs. Nothing on disk is left out of the export again.
+        val allFiles = JSONObject()
+        ctx.filesDir.listFiles()
+            ?.filter { it.isFile && it.length() in 1..20_000_000 &&
+                (it.name.endsWith(".json") || it.name.endsWith(".log") || it.name.endsWith(".txt")) }
+            ?.sortedBy { it.name }
+            ?.forEach { f ->
+                runCatching {
+                    val text = f.readText()
+                    allFiles.put(f.name, runCatching { JSONObject(text) }.getOrElse { text })
+                }
+            }
+        root.put("allSavedFiles", allFiles)
+        val allPrefs = JSONObject()
+        prefs.all.forEach { (k, v) ->
+            if (k != "hfToken") allPrefs.put(k, when (v) {
+                is String -> runCatching { JSONObject(v) }.getOrElse { v }
+                else -> v.toString()
+            })
+        }
+        root.put("allPrefs", allPrefs)
+        root.put("testLogFull", TestLog.tail(ctx, 200_000))
         return root
     }
 

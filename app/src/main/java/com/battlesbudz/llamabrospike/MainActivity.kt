@@ -83,9 +83,9 @@ class MainActivity : ComponentActivity() {
             views.forEach { addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
         }
 
-        root.addView(TextView(this).apply { text = "Llama Bro Spike v11"; textSize = 26f; setTextColor(Color.WHITE) })
+        root.addView(TextView(this).apply { text = "Llama Bro Spike v12"; textSize = 26f; setTextColor(Color.WHITE) })
         root.addView(note("One button. It downloads everything itself, runs the test, and asks you to read one sentence. Nothing to set up."))
-        bigStatus = TextView(this).apply { text = "v11 · Known-good control model first, then Qwen3.5, plain llama.cpp config. The test runs in the background — you can leave the app; the notification shows progress. Come back when it asks you to read one sentence. Send result saves a JSON file to Downloads, even mid-run — attach it in chat like Faraday diagnostics."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
+        bigStatus = TextView(this).apply { text = "v12 · Known-good control model first, then Qwen3.5, plain llama.cpp config. The test runs in the background — you can leave the app; the notification shows progress. Come back when it asks you to read one sentence. Send result saves a JSON file to Downloads, even mid-run — attach it in chat like Faraday diagnostics."; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 12) }
         root.addView(bigStatus)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         root.addView(progressBar)
@@ -598,7 +598,7 @@ class MainActivity : ComponentActivity() {
         // (lastDiagJson/lastAsrJson/last-result.json from the previous run),
         // so a finished run exports without re-running the test.
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val name = "llama-bro-spike-v11-result-$stamp.json"
+        val name = "llama-bro-spike-v12-result-$stamp.json"
         val json = buildExport().toString(2)
         runCatching {
             val values = android.content.ContentValues().apply {

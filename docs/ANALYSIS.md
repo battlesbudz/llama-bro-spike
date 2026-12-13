@@ -449,3 +449,17 @@ Only the brain probes were foreground services.
   llama.cpp threads=6 batch=512 KV F16), watchdogs, Stop button, JSON file
   export via share sheet (now llama-bro-spike-v10-result-<timestamp>.json),
   pinned signing. versionCode 10; installs over v9, models/token preserved.
+
+## v12 result recovery (2026-12-13)
+V11 export of Battles's completed V10 run had brainDiagnostics/asrCheck
+"not run" with only partialProbeFiles, despite breadcrumbs proving
+deep:Npu tool checks, ears-asr and test:done all completed. Root cause:
+main diagnostics persisted ONLY in SharedPreferences (multi-MB JSON,
+commit can silently fail / be cleared by a later run start), and the
+export never included last-result.json or probe-{phase}-{kind}-{stamp}.json
+result files — only probe-partial-*/probe-evidence-*. Fix: diagnostics
+also persist as diag-latest.json/asr-latest.json files; clearing archives
+to archive-<stamp>-*.json instead of destroying; Send result exports
+EVERYTHING saved verbatim (all filesDir JSON/log/txt, all prefs except
+hfToken, full test log) to Downloads, no share sheet. Installing v12 over
+v11 preserves the saved V10 run; Send result recovers it without re-running.

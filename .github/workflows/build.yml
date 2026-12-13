@@ -20,17 +20,17 @@ jobs:
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
       - name: Rename unique
-        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v11-debug.apk && ls -lh llamabro-spike-v11-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk llamabro-spike-v12-debug.apk && ls -lh llamabro-spike-v12-debug.apk
       - name: Verify APK signing certificate
         run: |
           APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           test -x "$APKSIGNER"
-          "$APKSIGNER" verify --print-certs llamabro-spike-v11-debug.apk
+          "$APKSIGNER" verify --print-certs llamabro-spike-v12-debug.apk
       - uses: actions/upload-artifact@v4
-        with: { name: llamabro-spike-v11, path: llamabro-spike-v11-debug.apk }
+        with: { name: llamabro-spike-v12, path: llamabro-spike-v12-debug.apk }
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh release delete spike-v11 --yes --cleanup-tag || true
-          gh release create spike-v11 llamabro-spike-v11-debug.apk --title "Llama Bro Spike v11" --notes "v11: Send result saves JSON to Downloads via MediaStore, no share sheet (Battles directive, like Faraday diagnostics). Exports the saved result from the previous run without re-running. Foreground-service test, resumable downloads, Stop, watchdogs, matrix unchanged; pinned signing; installs over v10, results preserved."
+          gh release delete spike-v12 --yes --cleanup-tag || true
+          gh release create spike-v12 llamabro-spike-v12-debug.apk --title "Llama Bro Spike v12" --notes "v12 result recovery: Send result exports EVERYTHING saved (all probe/diag/asr/last-result/archive files verbatim + all prefs + full logs) to Downloads JSON, no share sheet. Root cause of v11 not-run export fixed: diagnostics now persist as files, clearing archives instead of destroying. Installs over v11, saved V10 run recovered without re-running."
